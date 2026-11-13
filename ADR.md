@@ -19,3 +19,64 @@
 - "Дешевая" на старте
 ### Отрицательные
 - При бессрочном хранении через 2–3 года таблицы разрастутся до сотен гигабайт, что замедлит OLAP-запросы
+
+# API сервиса
+## Взаимодействие со станцией
+
+### 1. Получить данные станции и количество доступных повербанков
+
+`GET /station-data?id={station_id}`
+
+Resposnse:
+
+```json
+{
+  "id": "station_123",
+  "tariff_id": "tariff_1",
+  "location": "...",
+  "slots": {
+    "available": 5,
+    "total": 10
+  }
+}
+```
+
+### 2. Запросить выдачу повербанка
+
+`POST /eject-powerbank`
+
+Request:
+
+```json
+{
+  "station_id": "station_123"
+}
+```
+
+Response:
+
+```json
+{
+  "powerbank_id": "powerbank_638"
+}
+```
+
+### 3. Сообщить о возврате повербанка
+
+`POST /stations/{station_id}/returns`
+
+Request:
+
+```json
+{
+  "powerbank_id": "powerbank_638"
+}
+```
+
+Response:
+
+```json
+{
+  "status": "success"
+}
+```
