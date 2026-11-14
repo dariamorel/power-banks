@@ -18,22 +18,20 @@
 
 **Параметры на входе:**
 - Чтение информации об аренде: X * Y = 10 \* 10 = 100 RPS/user Total
-- Объём записей: 10 RPS × 1 КБ = 10 КБ/с = 864 МБ/сутки ≈ 315 ГБ/год
+- Объём записей: 10 RPS \* 1 КБ = 10 КБ/с = 864 МБ/сутки ≈ 315 ГБ/год
 
 ### Допущения по доп. параметрам бизнес-контекста
 
 | Допущение | Значение | Комментарий |
 | --- | --- | --- |
 | Средняя длительность аренды | 2 ч | |
-| Пик/среднее | 2× | от исходных требований |
-| Период периодического списания | 30 мин (конфиг) | FR-07 |
+| Пик увеличивает RPS до.. | 2x | от исходных требований |
+| Период списания за аренду | 30 мин (конфиг) | FR-07 |
 | Актуальность оффера | 5 мин (конфиг) | FR-03 |
-| Порог долга R | 3000 (конфиг) | FR-10 |
-| Доля неуспешных списаний | 5 % | приводит к долгу + ретраям (FR-08/09) |
 
 **Следовательно:**
 - Одновременно активных аренд: 10 RPS * 7200 с = 72 000.
-- Периодические списания: 72 000 / 1800 с = 40 RPS, пик = 80 RPS.
+- Периодические списания: 72 000 / 1800 с = 40 RPS, на пике = 80 RPS.
 
 ---
 
@@ -112,32 +110,14 @@ stations, tariffs, users, configs - внешние источники истин
 | ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
 | `stations`         | `id` PK, `tariff_id`, `location`, `status(online/offline/maintenance)`, `capacity`, `available_count`, `last_heartbeat_at`, `updated_at`                                                                                                                                                                        | снапшот станции для ответа на ручку `GET /v1/stations/{id}`, проверка доступности перед оффером (NFR-06)                                       |
 | `powerbanks`       | `id` PK, `station_id`, `slot_index`, `status(in_station/reserved/rented/lost/sold)`, `battery_pct`, `reserved_until`, `updated_at`                                                                                                                                                                              | резерв ПБ под оффер и аренду. Слот хранится здесь же, поэтому отдельная таблица слотов не нужна (FR-13)                                        |
-| `tariffs`          | `id` PK, `price_per_hour`, `free_period_min`, `default_deposit`, `fetched_at`                                                                                                                                                                                                                                   | Тарифа для ручки `POST /v1/offers` + используем если кэш пуст (NFR-08)                                                                         |
+| `tariffs`          | `id` PK, `price_per_hour`, `free_period_min`, `default_deposit`, `fetched_at`                                                                                                                                                                                                                                   | Тарифы для ручки `POST /v1/offers` + используем если кэш пуст (NFR-08)                                                                         |
 | `configs`          | `key` PK, `value jsonb`, `updated_at`                                                                                                                                                                                                                                                                           | последняя известная конфигурация (`offer_ttl`, `billing_period`, `debt_limit`, `last_banks_increase`), что есть запасной вариант кэша (NFR-07) |
 | `offers`           | `id` PK, `user_id`, `station_id`, `tariff_id`, `price_per_hour`, `free_period_min`, `deposit`, `status(active/consumed/expired/cancelled)`, `created_at`, `expires_at`                                                                                                                                          | `POST /v1/offers`, `GET /v1/offers/{id}`, `DELETE`; цена фиксируется в оффере (FR-01/02/03)                                                    |
-| `orders`           | `id` PK, `user_id`, `offer_id` UNIQUE, `powerbank_id`, `start_station_id`, `finish_station_id`, `price_per_hour`, `free_period_min`, `deposit`, `status(starting/active/closed/failed/bought_out)`, `started_at`, `finished_at`, `accrued_amount`, `total_amount`, `next_charge_at`, `bought_out`, `updated_at` | `POST /v1/offers/{offerId}/orders`, `GET /v1/orders/current`; FR-05/06/07/10                                                                   |
+| `orders`           | `id` PK, `user_id` UNIQUE, `offer_id` UNIQUE, `powerbank_id` UNIQUE, `start_station_id`, `finish_station_id`, `price_per_hour`, `free_period_min`, `deposit`, `status(starting/active/closed/failed/bought_out)`, `started_at`, `finished_at`, `accrued_amount`, `total_amount`, `next_charge_at`, `bought_out`, `updated_at` | `POST /v1/offers/{offerId}/orders`, `GET /v1/orders/current`; FR-05/06/07/10                                                                   |
 | `charges`          | `id` PK, `order_id`, `user_id`, `kind(hold/final/refund)`, `amount`, `period_key`, `status(pending/succeeded/failed)`, `attempts`, `next_retry_at`, `created_at`; UNIQUE(`order_id`,`kind`,`period_key`)                                                                                                        | один платеж на период аренды, повторные попытки, долг (FR-07/08/09)                                                                            |
 | `debts`            | `user_id` PK, `total_amount`, `updated_at`                                                                                                                                                                                                                                                                      | быстрый ответ `GET /v1/me/debt` (FR-08)                                                                                                        |
 | `idempotency_keys` | `key`, `user_id`, `endpoint`, `request_hash`, `response_code`, `response_body jsonb`, `created_at`, `expires_at`; UNIQUE(`user_id`,`endpoint`,`key`)                                                                                                                                                            | повторный запрос клиента отдает сохраненный ответ (NFR-04)                                                                                     |
 | `outbox`           | `id`, `aggregate_id`, `event_type`, `payload jsonb`, `created_at`, `published_at`, `attempts`                                                                                                                                                                                                                   | события, записанные в ту же транзакцию, что и заказ                                                                                            |
-
-### 3.3. Уникальные индексы в схеме
-
-```sql
--- FR-13: один активный заказ на пользователя
-CREATE UNIQUE INDEX ux_orders_one_active_per_user ON orders (user_id)
-  WHERE status IN ('starting', 'active');
-
--- FR-13: один ПБ не может быть в двух арендах
-CREATE UNIQUE INDEX ux_orders_one_active_pb ON orders (powerbank_id)
-  WHERE status IN ('starting', 'active');
-
--- оффер потребляется один раз
-CREATE UNIQUE INDEX ux_orders_offer ON orders (offer_id);
-
--- идемпотентность платежа: не более одного списания на период
-CREATE UNIQUE INDEX ux_charges_period ON charges (order_id, kind, period_key);
-```
 
 ## 4. Идемпотентность
 
@@ -166,7 +146,7 @@ CREATE UNIQUE INDEX ux_charges_period ON charges (order_id, kind, period_key);
 | Потребление оффера | `UPDATE offers … WHERE status='active' RETURNING` | оффер потребляется ровно один раз (FR-03/04) |
 | Старт аренды | `ux_orders_offer` + `ux_orders_one_active_per_user` | второй параллельный запрос падает на уникальном индексе → 409, второй ПБ не выдаётся (FR-13) |
 | Периодическое списание | `charges` UNIQUE(`order_id`,`kind`,`period_key`) | дубль задачи не даёт второе списание за тот же период |
-| Возврат ПБ | переход `active → closed` в `orders` (один раз) | повтор события не создаёт второе списание (FR-06) |
+| Возврат ПБ | переход между статусами в `orders` происходит только 1 раз | повтор события не создаёт второе списание (FR-06) |
 | Форс-закрытие по долгу | `orders.status` + `orders.bought_out` | закрытие идемпотентно (FR-10) |
 
 ### 4.3. Transactional outbox
@@ -196,7 +176,7 @@ CREATE UNIQUE INDEX ux_charges_period ON charges (order_id, kind, period_key);
 | Уровень | Когда включаем                 | Что отключаем                                  | Что продолжает работать                           |
 | ------- | ------------------------------ | ---------------------------------------------- | ------------------------------------------------- |
 | L0      | норма                          | -                                              | все                                               |
-| L1      | p95 выше обычного, всплеск RPS | карта станций и история аренд (кэш), аналитика | оффер, старт, возврат, текущая аренда             |
+| L1      | p95 выше обычного, всплеск RPS | карта станций и история аренд (кэш) | оффер, старт, возврат, текущая аренда             |
 | L2      | ошибки payments > 20 %         | новые аренды                                   | активные аренды, возвраты, долг, ретраи списаний  |
 | L3      | недоступен stations            | создание офферов и старт аренды                | просмотр текущей аренды, долг, фиксация возвратов |
 | L4      | недоступна БД                  | все                                            | 503 + страница обслуживания                       |
