@@ -29,7 +29,7 @@ RabbitMQ Management: http://localhost:15672 (локальные rental/rental).
 подписанный токен пользователя, полноценная регистрация не входит в заготовку.
 
 ```sh
-TOKEN=$(uv run python scripts/token.py alice)
+TOKEN=$(uv run python scripts/issue_token.py alice)
 curl -X POST http://localhost:8000/v1/offers \
   -H "Authorization: Bearer $TOKEN" -H 'Idempotency-Key: first-offer' \
   -H 'Content-Type: application/json' -d '{"station_id":"station-1"}'
