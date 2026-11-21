@@ -1,0 +1,107 @@
+x-source: &source
+  build: .
+  environment: &environment
+    SERVICE_TOKEN: ${SERVICE_TOKEN:-local-development-only}
+    STATE_FILE: /data/state.json
+    BACKEND_URL: http://backend:8000
+  tmpfs:
+    - /tmp
+services:
+  backend:
+    build: .
+    command: [uvicorn, 'rental.app:app', --host, '0.0.0.0', --port, '8000']
+    environment:
+      SERVICE_TOKEN: ${SERVICE_TOKEN:-local-development-only}
+      AUTH_SECRET: ${AUTH_SECRET:-local-demo-auth-secret}
+      DATABASE_URL: postgresql://rental:${POSTGRES_PASSWORD:-rental}@postgres:5432/rental
+      RABBIT_URL: amqp://rental:${RABBIT_PASSWORD:-rental}@rabbitmq:5672/
+      STATIONS_URL: http://stations:8000
+      TARIFFS_URL: http://tariffs:8000
+      USERS_URL: http://users:8000
+      CONFIG_URL: http://config:8000
+      PAYMENTS_URL: http://payments:8000
+      MAX_CONCURRENT_REQUESTS: ${MAX_CONCURRENT_REQUESTS:-100}
+    ports: ['127.0.0.1:8000:8000']
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+  payments:
+    build: .
+    command: [uvicorn, 'adjacent.payments:app', --host, '0.0.0.0', --port, '8000']
+    environment:
+      <<: *environment
+      ROLE: payments
+      STATE_FILE: /data/payments.json
+      RABBIT_URL: amqp://rental:${RABBIT_PASSWORD:-rental}@rabbitmq:5672/
+    ports: ['127.0.0.1:8105:8000']
+    volumes: [payments-data:/data]
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: rental
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-rental}
+      POSTGRES_DB: rental
+    ports: ['127.0.0.1:5432:5432']
+    volumes: [postgres-data:/var/lib/postgresql/data]
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U rental']
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  rabbitmq:
+    image: rabbitmq:4-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: rental
+      RABBITMQ_DEFAULT_PASS: ${RABBIT_PASSWORD:-rental}
+    ports: ['127.0.0.1:5672:5672', '127.0.0.1:15672:15672']
+    volumes: [rabbit-data:/var/lib/rabbitmq]
+    healthcheck:
+      test: [CMD, rabbitmq-diagnostics, -q, ping]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+  stations:
+    <<: *source
+    environment:
+      <<: *environment
+      ROLE: stations
+      STATE_FILE: /data/stations.json
+    volumes: [stations-data:/data]
+    ports: ['127.0.0.1:8101:8000']
+  tariffs:
+    <<: *source
+    environment:
+      <<: *environment
+      ROLE: tariffs
+      STATE_FILE: /data/tariffs.json
+    volumes: [tariffs-data:/data]
+    ports: ['127.0.0.1:8102:8000']
+  users:
+    <<: *source
+    environment:
+      <<: *environment
+      ROLE: users
+      STATE_FILE: /data/users.json
+    volumes: [users-data:/data]
+    ports: ['127.0.0.1:8103:8000']
+  config:
+    <<: *source
+    environment:
+      <<: *environment
+      ROLE: config
+      STATE_FILE: /data/config.json
+    volumes: [config-data:/data]
+    ports: ['127.0.0.1:8104:8000']
+volumes:
+  postgres-data:
+  rabbit-data:
+  stations-data:
+  tariffs-data:
+  users-data:
+  config-data:
+  payments-data:

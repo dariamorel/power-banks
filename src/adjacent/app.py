@@ -1,0 +1,302 @@
+"""Separate starter-compatible sources with durable station operation IDs.
+
+Run one process per ROLE. No access to the rental PostgreSQL database.
+"""
+
+import asyncio
+import contextlib
+import fcntl
+import json
+import os
+import secrets
+import time
+from contextlib import asynccontextmanager, contextmanager
+from copy import deepcopy
+from datetime import datetime, timezone
+from pathlib import Path
+
+from fastapi import FastAPI, Header, HTTPException
+from pydantic import BaseModel, Field
+
+from rental.sources import DEFAULT_CONFIG
+
+
+@asynccontextmanager
+async def lifespan(app):
+    async def replay_returns():
+        while True:
+            try:
+                with state() as data:
+                    events = [
+                        (bank, event["station_id"])
+                        for bank, event in data.get("returns", {}).items()
+                        if not event.get("delivered")
+                    ]
+                for bank, station in events:
+                    try:
+                        await asyncio.to_thread(
+                            return_bank, ReturnBank(station_id=station, powerbank_id=bank), TOKEN
+                        )
+                    except Exception:
+                        pass  # The physical event remains durable for the next retry.
+            except asyncio.CancelledError:
+                raise
+            await asyncio.sleep(1)
+
+    task = asyncio.create_task(replay_returns()) if ROLE == "stations" else None
+    yield
+    if task:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
+app = FastAPI(title=f"Powerbank {os.getenv('ROLE', 'stations')} mock", lifespan=lifespan)
+ROLE = os.getenv("ROLE", "stations")
+STATE = Path(os.getenv("STATE_FILE", f"/tmp/powerbank-{ROLE}.json"))
+TOKEN = os.getenv("SERVICE_TOKEN", "local-development-only")
+
+
+@contextmanager
+def state():
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    with STATE.with_suffix(".lock").open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        data = (
+            json.loads(STATE.read_text())
+            if STATE.exists()
+            else {
+                "operations": {},
+                "stations": {},
+                "settings": deepcopy(DEFAULT_CONFIG),
+                "offline": False,
+                "delay_ms": 0,
+            }
+        )
+        try:
+            yield data
+        except BaseException:
+            raise
+        else:
+            temp = STATE.with_suffix(".tmp")
+            with temp.open("w") as f:
+                json.dump(data, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temp, STATE)
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def authorize(token):
+    if not secrets.compare_digest(token or "", TOKEN):
+        raise HTTPException(401, "INVALID_SERVICE_TOKEN")
+
+
+def require(role):
+    if ROLE != role:
+        raise HTTPException(404)
+    with state() as data:
+        offline, delay = data["offline"], data["delay_ms"]
+    if offline:
+        raise HTTPException(503, "SIMULATED_OUTAGE")
+    time.sleep(delay / 1000)
+
+
+@app.get("/health")
+def health():
+    return {"role": ROLE, "status": "ok"}
+
+
+class Faults(BaseModel):
+    offline: bool = False
+    delay_ms: int = Field(default=0, ge=0, le=30000)
+
+
+@app.put("/internal/faults")
+def faults(body: Faults, x_service_token: str = Header(default="")):
+    authorize(x_service_token)
+    with state() as data:
+        data.update(body.model_dump())
+    return body
+
+
+@app.get("/configs")
+def configs():
+    require("config")
+    with state() as data:
+        return deepcopy(data["settings"])
+
+
+@app.put("/internal/configs")
+def update_configs(body: dict, x_service_token: str = Header(default="")):
+    authorize(x_service_token)
+    require("config")
+    with state() as data:
+        data["settings"].update(body)
+        return deepcopy(data["settings"])
+
+
+@app.get("/tariff")
+def tariff(id: str):
+    require("tariffs")
+    with state() as data:
+        return data.get("tariffs", {}).get(
+            id, {"id": id, "price_per_hour": 10000, "free_period_min": 5, "default_deposit": 30000}
+        )
+
+
+class TariffInput(BaseModel):
+    price_per_hour: int = Field(ge=0)
+    free_period_min: int = Field(ge=0)
+    default_deposit: int = Field(ge=0)
+
+
+@app.put("/internal/tariffs/{tariff_id}")
+def update_tariff(tariff_id: str, body: TariffInput, x_service_token: str = Header(default="")):
+    authorize(x_service_token)
+    require("tariffs")
+    with state() as data:
+        data.setdefault("tariffs", {})[tariff_id] = body.model_dump() | {"id": tariff_id}
+    return {"updated": True}
+
+
+@app.get("/user-profile")
+def user(id: str):
+    require("users")
+    return {
+        "id": id,
+        "has_subscribtion": id.startswith("subscriber-"),
+        "trusted": id.startswith("trusted-"),
+    }
+
+
+def get_station(data, station_id):
+    if station_id not in data["stations"]:
+        data["stations"][station_id] = (
+            []
+            if station_id == "empty-station-id"
+            else [
+                {"index": i, "empty": False, "charge": 100, "powerbank_id": f"{station_id}-pb-{i}"}
+                for i in range(1, 21)
+            ]
+        )
+    return data["stations"][station_id]
+
+
+@app.get("/station-data")
+def station(id: str):
+    require("stations")
+    with state() as data:
+        slots = deepcopy(get_station(data, id))
+    return {"id": id, "tariff_id": "tariff18", "location": "Test station", "slots": slots}
+
+
+class Eject(BaseModel):
+    station_id: str
+    operation_id: str
+
+
+@app.post("/eject-powerbank")
+def eject(body: Eject, x_service_token: str = Header(default="")):
+    authorize(x_service_token)
+    require("stations")
+    with state() as data:
+        previous = data["operations"].get(body.operation_id)
+        if previous:
+            if previous["station_id"] != body.station_id:
+                raise HTTPException(409, "OPERATION_CONFLICT")
+            return deepcopy(previous)
+        slot = next(
+            (s for s in get_station(data, body.station_id) if not s["empty"] and s["charge"] > 0),
+            None,
+        )
+        result = {
+            "operation_id": body.operation_id,
+            "station_id": body.station_id,
+            "status": "succeeded" if slot else "failed",
+            "success": bool(slot),
+            "powerbank_id": slot["powerbank_id"] if slot else None,
+            "issued_at": datetime.now(timezone.utc).isoformat() if slot else None,
+        }
+        if slot:
+            slot["empty"] = True
+            data.setdefault("returns", {}).pop(slot["powerbank_id"], None)
+        data["operations"][body.operation_id] = result
+        return deepcopy(result)
+
+
+@app.get("/operations/{operation_id}")
+def operation(operation_id: str, x_service_token: str = Header(default="")):
+    authorize(x_service_token)
+    require("stations")
+    with state() as data:
+        if operation_id not in data["operations"]:
+            raise HTTPException(404, "OPERATION_NOT_FOUND")
+        return deepcopy(data["operations"][operation_id])
+
+
+class ReturnBank(BaseModel):
+    station_id: str
+    powerbank_id: str
+
+
+@app.post("/internal/return-powerbank")
+def return_bank(body: ReturnBank, x_service_token: str = Header(default="")):
+    """Emulator's physical return event. Retry sends the same physical timestamp."""
+    import httpx
+
+    authorize(x_service_token)
+    require("stations")
+    with state() as data:
+        known = next(
+            (
+                s
+                for slots in data["stations"].values()
+                for s in slots
+                if s.get("powerbank_id") == body.powerbank_id
+            ),
+            None,
+        )
+        if not known:
+            raise HTTPException(404, "POWERBANK_NOT_FOUND")
+        event = data.setdefault("returns", {}).setdefault(
+            body.powerbank_id,
+            {
+                "returned_at": datetime.now(timezone.utc).isoformat(),
+                "station_id": body.station_id,
+            },
+        )
+        if event.get("delivered"):
+            return event["result"]
+        event = deepcopy(event)
+    response = httpx.post(
+        os.getenv("BACKEND_URL", "http://localhost:8000")
+        + f"/v1/stations/{event['station_id']}/returns",
+        json={"powerbank_id": body.powerbank_id, "returned_at": event["returned_at"]},
+        headers={"X-Service-Token": TOKEN},
+        timeout=3,
+    )
+    if response.status_code != 200:
+        raise HTTPException(503, "RETURN_CALLBACK_DEFERRED")
+    with state() as data:
+        if data["returns"][body.powerbank_id].get("delivered"):
+            return data["returns"][body.powerbank_id]["result"]
+        data["returns"][body.powerbank_id].update(delivered=True, result=response.json())
+        for slots in data["stations"].values():
+            for slot in slots:
+                if slot.get("powerbank_id") == body.powerbank_id:
+                    slot["powerbank_id"] = None
+                    slot["empty"] = True
+            data.setdefault("returns", {}).pop(slot["powerbank_id"], None)
+        target = get_station(data, event["station_id"])
+        slot = next((slot for slot in target if slot["empty"]), None)
+        if slot is None:
+            slot = {"index": len(target) + 1}
+            target.append(slot)
+        slot.update(
+            empty=False,
+            charge=0 if response.json().get("status") == "bought_out" else 100,
+            powerbank_id=body.powerbank_id,
+        )
+    return response.json()

@@ -1,0 +1,160 @@
+"""HTTP contracts adapted from the original data_requests.py."""
+
+import asyncio
+import json
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
+from time import monotonic
+
+import httpx
+
+from rental.cache import FreshLRU
+from rental.settings import Settings
+
+# No billing formula or buyout interpretation is assumed here.
+DEFAULT_CONFIG = {
+    "offer_ttl": 300,
+    "tariff_ttl": 600,
+    "billing_period": 1800,
+    "retry_interval": 60,
+    "callback_timeout": 10,
+    "reserve_wait": 2,
+    "max_debt_R": 300000,
+    "price_coeff_settings": {"last_banks_increase": 1.5, "low_stock_threshold": 2},
+}
+
+
+class SourceUnavailable(Exception):
+    def __init__(self, name: str):
+        self.name = name
+        super().__init__(f"{name.upper()}_UNAVAILABLE")
+
+
+class Sources:
+    def __init__(self, settings: Settings, client: httpx.AsyncClient, pool=None):
+        self.settings, self.client = settings, client
+        self.pool = pool
+        self.tariffs = FreshLRU[dict](settings.cache_capacity)
+        self._config = deepcopy(DEFAULT_CONFIG)
+        self._config_at = float("-inf")
+        self._config_lock = asyncio.Lock()
+
+    async def restore(self):
+        if self.pool:
+            async with self.pool.acquire() as c:
+                for row in await c.fetch("SELECT key,value FROM configs"):
+                    self._config[row["key"]] = json.loads(row["value"])
+
+    async def request(self, service: str, method: str, path: str, **kwargs):
+        try:
+            response = await self.client.request(
+                method,
+                self.settings.source_url(service) + path,
+                timeout=self.settings.timeout_seconds,
+                headers={"X-Service-Token": self.settings.service_token},
+                **kwargs,
+            )
+            response.raise_for_status()
+            result = response.json()
+            if not isinstance(result, dict):
+                raise ValueError("expected JSON object")
+            if path == "/user-profile" and any(
+                type(result.get(k)) is not bool for k in ("trusted", "has_subscribtion")
+            ):
+                raise ValueError("invalid user profile")
+            if path == "/tariff" and (
+                "id" not in result
+                or any(
+                    type(result.get(k)) is not int or result[k] < 0
+                    for k in ("price_per_hour", "free_period_min", "default_deposit")
+                )
+            ):
+                raise ValueError("invalid tariff")
+            if path == "/station-data" and (
+                not isinstance(result.get("slots"), list) or "tariff_id" not in result
+            ):
+                raise ValueError("invalid station")
+            if path == "/tariff":
+                result["fetched_at"] = datetime.now(timezone.utc)
+            return result
+        except (httpx.HTTPError, ValueError) as exc:
+            raise SourceUnavailable(service) from exc
+
+    async def config(self) -> dict:
+        async with self._config_lock:
+            if monotonic() - self._config_at >= 60:
+                try:
+                    fetched = await self.request("config", "GET", "/configs")
+                    merged = deepcopy(DEFAULT_CONFIG)
+                    merged.update(fetched)
+                    for name in (
+                        "offer_ttl",
+                        "tariff_ttl",
+                        "billing_period",
+                        "retry_interval",
+                        "callback_timeout",
+                        "reserve_wait",
+                        "max_debt_R",
+                    ):
+                        if not isinstance(merged[name], (int, float)) or merged[name] <= 0:
+                            raise ValueError(f"invalid config {name}")
+                    if type(merged["max_debt_R"]) is not int:
+                        raise ValueError("max_debt_R must be integer kopecks")
+                    self._config = merged
+                    if self.pool:
+                        async with self.pool.acquire() as c, c.transaction():
+                            for name, value in merged.items():
+                                await c.execute(
+                                    """INSERT INTO configs VALUES($1,$2::jsonb,now())
+                                    ON CONFLICT(key) DO UPDATE SET value=$2::jsonb,updated_at=now()""",
+                                    name,
+                                    json.dumps(value),
+                                )
+                except (SourceUnavailable, ValueError, TypeError):
+                    pass  # Config alone may use the last valid value, even after one minute.
+                self._config_at = monotonic()
+            return deepcopy(self._config)
+
+    async def station(self, station_id: str):
+        return await self.request("stations", "GET", "/station-data", params={"id": station_id})
+
+    async def user(self, user_id: str):
+        try:
+            result = await self.request("users", "GET", "/user-profile", params={"id": user_id})
+            return result | {"pricing_mode": "normal"}
+        except SourceUnavailable:
+            return {
+                "id": user_id,
+                "has_subscribtion": False,
+                "trusted": False,
+                "pricing_mode": "greedy",
+            }
+
+    async def tariff(self, tariff_id: str, ttl: float):
+        async def fetch():
+            try:
+                return await self.request("tariffs", "GET", "/tariff", params={"id": tariff_id})
+            except SourceUnavailable:
+                if self.pool:
+                    async with self.pool.acquire() as c:
+                        row = await c.fetchrow(
+                            "SELECT * FROM tariffs WHERE id=$1 AND fetched_at>$2",
+                            tariff_id,
+                            datetime.now(timezone.utc) - timedelta(seconds=ttl),
+                        )
+                        if row:
+                            return dict(row)
+                raise
+
+        value = await self.tariffs.get(tariff_id, ttl, fetch)
+        if datetime.now(timezone.utc) - value["fetched_at"] >= timedelta(seconds=ttl):
+            self.tariffs.items.pop(tariff_id, None)
+            value = await self.tariffs.get(tariff_id, ttl, fetch)
+        return value
+
+    async def offer_inputs(self, station_id: str, user_id: str):
+        station, user, config = await asyncio.gather(
+            self.station(station_id), self.user(user_id), self.config()
+        )
+        tariff = await self.tariff(station["tariff_id"], config["tariff_ttl"])
+        return station, user, tariff, config

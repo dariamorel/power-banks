@@ -1,0 +1,1 @@
+"""Powerbank rental backend."""

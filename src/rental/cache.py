@@ -1,0 +1,31 @@
+"""Bounded LRU with strict freshness and one in-flight refresh per key."""
+
+import asyncio
+from collections import OrderedDict
+from time import monotonic
+from typing import Awaitable, Callable, Generic, TypeVar
+
+T = TypeVar("T")
+
+
+class FreshLRU(Generic[T]):
+    def __init__(self, capacity: int, clock: Callable[[], float] = monotonic):
+        if capacity < 1:
+            raise ValueError("capacity must be positive")
+        self.capacity, self.clock = capacity, clock
+        self.items: OrderedDict[str, tuple[float, T]] = OrderedDict()
+        self.lock = asyncio.Lock()
+
+    async def get(self, key: str, ttl: float, fetch: Callable[[], Awaitable[T]]) -> T:
+        # A single lock also bounds metadata when callers use arbitrary tariff IDs.
+        async with self.lock:
+            item = self.items.get(key)
+            if item is not None and self.clock() - item[0] < ttl:
+                self.items.move_to_end(key)
+                return item[1]
+            value = await fetch()  # A failed refresh never makes an expired value valid.
+            self.items[key] = (self.clock(), value)
+            self.items.move_to_end(key)
+            while len(self.items) > self.capacity:
+                self.items.popitem(last=False)
+            return value
