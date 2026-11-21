@@ -118,6 +118,8 @@ async def run(args):
             return final
 
         async def check(name, action):
+            if args.case and action.__name__ not in args.case:
+                return
             begin = time.monotonic()
             try:
                 details = await action()
@@ -466,5 +468,27 @@ if __name__ == "__main__":
     parser.add_argument("--port-offset", type=int, default=0)
     parser.add_argument("--docker", default="docker")
     parser.add_argument("--project", default="powerbank-hw")
+    parser.add_argument(
+        "--case",
+        action="append",
+        choices=[
+            "auth",
+            "idempotency",
+            "stock_race",
+            "expiry",
+            "stations_critical",
+            "fallback",
+            "overload",
+            "tariffs_cache",
+            "config_cache",
+            "payments_outage",
+            "delayed_callback",
+            "broker_outage",
+            "return_replay",
+            "db_outage",
+            "buyout",
+        ],
+        help="Run one named check, repeat --case to select several; by default run all checks",
+    )
     parser.add_argument("--output", type=Path, default=Path("reports/acceptance.json"))
     raise SystemExit(asyncio.run(run(parser.parse_args())))

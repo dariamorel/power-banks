@@ -4,6 +4,7 @@ import httpx
 import pytest
 
 from rental.cache import FreshLRU
+from rental.domain import price
 from rental.settings import Settings
 from rental.sources import Sources, SourceUnavailable
 
@@ -45,6 +46,12 @@ async def test_users_failure_uses_regular_deposit_and_no_subscription():
     assert result["has_subscribtion"] is False
     assert result["trusted"] is False
     assert result["pricing_mode"] == "greedy"
+    assert price(
+        {"slots": [{"empty": False, "charge": 100}]},
+        result,
+        {"price_per_hour": 10000, "free_period_min": 5, "default_deposit": 30000},
+        {"price_coeff_settings": {"last_banks_increase": 1.5}},
+    ) == (15000, 5, 30000)
 
 
 async def test_config_retains_last_valid_value_after_outage():

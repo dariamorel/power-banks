@@ -80,6 +80,8 @@ Stations отправит backend время физического возвра
 
 ## Тесты и нагрузка
 
+[Тест и команда запуска для каждого FR/NFR и пункта ДЗ](docs/REQUIREMENTS_TESTS.md).
+
 ```sh
 uv run pytest -q
 uv run ruff check src tests scripts
