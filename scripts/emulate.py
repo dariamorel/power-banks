@@ -24,11 +24,22 @@ def percentile(values, p):
     return values[max(0, math.ceil(len(values) * p) - 1)] if values else None
 
 
+def slo_violations(samples, limits):
+    return {
+        label: {"actual_p95_ms": percentile(values, 0.95), "limit_ms": limits[label]}
+        for label, values in samples.items()
+        if values and label in limits and percentile(values, 0.95) > limits[label]
+    }
+
+
 async def run(args):
     samples = collections.defaultdict(list)
     errors = collections.Counter()
     totals = collections.Counter()
     secret = os.getenv("AUTH_SECRET", "local-demo-auth-secret")
+    tariff_id = "accelerated-" + str(uuid4())
+    run_id = str(uuid4())
+    limits = json.loads(args.slo.read_text())
     service_token = os.getenv("SERVICE_TOKEN", "local-development-only")
     async with httpx.AsyncClient(timeout=10, limits=httpx.Limits(max_connections=300)) as client:
         if args.accelerated:
@@ -36,8 +47,8 @@ async def run(args):
             for url, payload in [
                 (args.config + "/internal/configs", {"billing_period": 0.5, "retry_interval": 1}),
                 (
-                    args.tariffs + "/internal/tariffs/tariff18",
-                    {"price_per_hour": 360000, "free_period_min": 0, "default_deposit": 30000},
+                    args.tariffs + "/internal/tariffs/" + tariff_id,
+                    {"price_per_hour": 360000, "free_period_min": 0, "default_deposit": 0},
                 ),
             ]:
                 result = await client.put(url, json=payload, headers=headers)
@@ -60,14 +71,27 @@ async def run(args):
             finally:
                 samples[label].append((time.monotonic() - begin) * 1000)
 
-        async def rental(i):
+        async def rental(i, debt_mode=False):
             user = f"load-{uuid4()}"
             headers = {
                 "Authorization": "Bearer " + issue(user, secret),
                 "Idempotency-Key": str(uuid4()),
             }
             # A station per concurrent rental prevents artificially running out of mock stock.
-            station = f"load-{i}"
+            station = f"load-{run_id}-{i}"
+            admin = {"X-Service-Token": service_token}
+            if args.accelerated:
+                response = await client.put(
+                    args.stations + f"/internal/stations/{station}/tariff",
+                    headers=admin,
+                    json={"tariff_id": tariff_id},
+                )
+                response.raise_for_status()
+            if debt_mode:
+                response = await client.put(
+                    args.payments + f"/internal/balances/{user}", headers=admin, json={"amount": 0}
+                )
+                response.raise_for_status()
             offer = await call(
                 "offer",
                 "POST",
@@ -75,11 +99,17 @@ async def run(args):
                 headers=headers,
                 json={"station_id": station},
             )
+            if args.accelerated and (
+                offer["price_per_hour"] != 360000
+                or offer["free_period_min"] != 0
+                or offer["deposit"] != 0
+            ):
+                raise RuntimeError("accelerated tariff was not applied")
+            issuance_begin = time.monotonic()
             order = await call(
                 "start", "POST", args.backend + f"/v1/offers/{offer['id']}/orders", headers=headers
             )
             deadline = time.monotonic() + args.settle_timeout
-            issuance_begin = time.monotonic()
             while True:
                 info = await call(
                     "status", "GET", args.backend + f"/v1/orders/{order['id']}", headers=headers
@@ -90,9 +120,64 @@ async def run(args):
                     raise RuntimeError("issuance failed or timed out")
                 await asyncio.sleep(0.1)
             samples["issuance_total"].append((time.monotonic() - issuance_begin) * 1000)
+            if debt_mode:
+                while True:
+                    debt = await call(
+                        "status", "GET", args.backend + f"/v1/orders/{order['id']}", headers=headers
+                    )
+                    response = await client.get(
+                        args.payments + f"/internal/orders/{order['id']}/operations", headers=admin
+                    )
+                    response.raise_for_status()
+                    if debt["debt"] > 0 and any(
+                        op["command"] == "charge_payment" and op["status"] == "failed"
+                        for op in response.json()
+                    ):
+                        break
+                    if time.monotonic() > deadline:
+                        raise RuntimeError("debt did not appear during rental")
+                    await asyncio.sleep(0.1)
+                response = await client.put(
+                    args.payments + f"/internal/balances/{user}",
+                    headers=admin,
+                    json={"amount": 1000000},
+                )
+                response.raise_for_status()
             for _ in range(args.views):
                 await call("view", "GET", args.backend + "/v1/orders/current", headers=headers)
                 await asyncio.sleep(args.rental_seconds / max(1, args.views))
+            if args.accelerated:
+                while True:
+                    periodic = await call(
+                        "status", "GET", args.backend + f"/v1/orders/{order['id']}", headers=headers
+                    )
+                    if periodic["paid_amount"] > 0:
+                        break
+                    if time.monotonic() > deadline:
+                        raise RuntimeError("no periodic payment before physical return")
+                    await asyncio.sleep(0.1)
+                totals["periodic_payment_verified"] += 1
+            if debt_mode:
+                while True:
+                    response = await client.get(
+                        args.payments + f"/internal/orders/{order['id']}/operations", headers=admin
+                    )
+                    response.raise_for_status()
+                    operations = response.json()
+                    failed = {
+                        op["operation_id"].split(":")[0]
+                        for op in operations
+                        if op["command"] == "charge_payment" and op["status"] == "failed"
+                    }
+                    if any(
+                        op["operation_id"].split(":")[0] in failed and op["status"] == "succeeded"
+                        for op in operations
+                    ):
+                        break
+                    if time.monotonic() > deadline:
+                        raise RuntimeError("no successful new attempt after debt top-up")
+                    await asyncio.sleep(0.1)
+                totals["debt_retry_verified"] += 1
             await call(
                 "return",
                 "POST",
@@ -112,6 +197,10 @@ async def run(args):
                 await asyncio.sleep(0.1)
             totals["completed_rentals"] += 1
 
+        if args.debt_scenario:
+            if not args.accelerated:
+                raise ValueError("--debt-scenario requires --accelerated")
+            await rental("debt-probe", debt_mode=True)
         started = time.monotonic()
         tasks = []
         for i in range(math.ceil(args.rps * args.seconds)):
@@ -119,7 +208,10 @@ async def run(args):
             tasks.append(asyncio.create_task(rental(i)))
         results = await asyncio.gather(*tasks, return_exceptions=True)
         failures = [str(r) for r in results if isinstance(r, BaseException)]
+        violations = slo_violations(samples, limits)
         report = {
+            "slo_violations": violations,
+            "slo_limits_ms": limits,
             "arrival_rps": args.rps,
             "arrival_seconds": args.seconds,
             "views_per_rental": args.views,
@@ -161,13 +253,16 @@ async def run(args):
             + "</table>"
         )
         print(json.dumps(report, ensure_ascii=False, indent=2))
-        return bool(failures or errors)
+        return bool(failures or errors or violations)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--backend", default="http://localhost:8000")
     parser.add_argument("--stations", default="http://localhost:8101")
+    parser.add_argument("--slo", type=Path, default=Path("config/latency_slo.json"))
+    parser.add_argument("--payments", default="http://localhost:8105")
+    parser.add_argument("--debt-scenario", action="store_true")
     parser.add_argument("--config", default="http://localhost:8104")
     parser.add_argument("--tariffs", default="http://localhost:8102")
     parser.add_argument(

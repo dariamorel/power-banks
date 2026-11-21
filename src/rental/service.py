@@ -41,17 +41,67 @@ class RentalService:
             period,
         )
 
+    async def net_paid(self, c, order_id):
+        return int(
+            await c.fetchval(
+                """SELECT COALESCE(sum(CASE WHEN kind='final' THEN amount
+            WHEN kind='compensation' THEN -amount ELSE 0 END),0)
+            FROM charges WHERE order_id=$1 AND status='succeeded'""",
+                order_id,
+            )
+        )
+
     async def update_debt(self, c, user):
         await self.lock_user(c, user)
-        # Derive debt rather than incrementing on each delivery/retry.
         await c.execute(
             """INSERT INTO debts(user_id,total_amount) SELECT $1,
-            COALESCE(sum(GREATEST(o.accrued_amount-COALESCE(p.paid,0),0)),0)::bigint
-            FROM orders o LEFT JOIN (SELECT order_id,sum(amount) paid FROM charges
-              WHERE kind='final' AND status='succeeded' GROUP BY order_id) p ON p.order_id=o.id
+            COALESCE(sum(GREATEST(o.accrued_amount-p.paid,0)),0)::bigint
+            FROM orders o CROSS JOIN LATERAL (
+              SELECT COALESCE(sum(CASE WHEN kind='final' THEN amount
+                 WHEN kind='compensation' THEN -amount ELSE 0 END),0) paid
+              FROM charges WHERE order_id=o.id AND status='succeeded') p
             WHERE o.user_id=$1 ON CONFLICT(user_id) DO UPDATE
             SET total_amount=EXCLUDED.total_amount,updated_at=now()""",
             user,
+        )
+
+    async def reconcile_closed(self, c, order):
+        if order["status"] not in ("closed", "bought_out", "failed"):
+            return
+        cost = order["total_amount"]
+        paid = await self.net_paid(c, order["id"])
+        # A definitive failure can be cancelled; an unknown attempt must finish unchanged.
+        await c.execute(
+            """UPDATE charges SET status='cancelled',next_retry_at=NULL
+            WHERE order_id=$1 AND kind='final' AND status='failed' AND amount>$2""",
+            order["id"],
+            max(0, cost - paid),
+        )
+        charges = await c.fetch("SELECT * FROM charges WHERE order_id=$1", order["id"])
+        open_money = any(
+            ch["kind"] in ("final", "compensation") and ch["status"] in ("pending", "failed")
+            for ch in charges
+        )
+        if not open_money and paid != cost:
+            kind = "compensation" if paid > cost else "final"
+            await self.charge(c, order, kind, abs(paid - cost), f"settlement:{cost}:{paid}")
+        hold = next(ch for ch in charges if ch["kind"] == "hold")
+        if hold["status"] == "succeeded" and not open_money and paid == cost:
+            await self.charge(c, order, "refund", 0, "deposit")
+        # Equality matters: a paid excess must not be reported as settled.
+        unsettled = await c.fetchval(
+            """SELECT 1 FROM charges WHERE order_id=$1
+            AND status IN ('pending','failed') AND NOT(kind='hold' AND status='failed')""",
+            order["id"],
+        )
+        released = hold["status"] == "failed" or await c.fetchval(
+            "SELECT 1 FROM charges WHERE order_id=$1 AND kind='refund' AND status='succeeded'",
+            order["id"],
+        )
+        await c.execute(
+            "UPDATE orders SET settled_at=$2 WHERE id=$1",
+            order["id"],
+            utcnow() if paid == cost and not unsettled and released else None,
         )
 
     async def create_offer(self, user, station_id, key):
@@ -97,8 +147,8 @@ class RentalService:
                 raise Problem(409, "ALREADY_HAS_ACTIVE_RENTAL")
             row = await c.fetchrow(
                 """INSERT INTO offers
-                (id,user_id,station_id,tariff_id,price_per_hour,free_period_min,deposit,status,created_at,expires_at)
-                VALUES($1,$2,$3,$4,$5,$6,$7,'active',$8,$9) RETURNING *""",
+                (id,user_id,station_id,tariff_id,price_per_hour,free_period_min,deposit,status,created_at,expires_at,buyout_limit)
+                VALUES($1,$2,$3,$4,$5,$6,$7,'active',$8,$9,$10) RETURNING *""",
                 uuid4(),
                 user,
                 station_id,
@@ -108,6 +158,7 @@ class RentalService:
                 deposit,
                 now,
                 now + timedelta(seconds=config["offer_ttl"]),
+                config["max_debt_R"],
             )
             # Keep source snapshots for diagnostics and recovery; pricing is frozen in the offer.
             await c.execute(
@@ -177,6 +228,7 @@ class RentalService:
             )
             if old:
                 return dict(old)
+        config = await self.sources.config()
         await self.sources.station(offer["station_id"])  # Stations is critical at acceptance too.
         async with self.pool.acquire() as c, c.transaction():
             await self.lock_user(c, user)
@@ -192,9 +244,12 @@ class RentalService:
                 "SELECT 1 FROM orders WHERE user_id=$1 AND status IN ('starting','active')", user
             ):
                 raise Problem(409, "ALREADY_HAS_ACTIVE_RENTAL")
+            debt = await c.fetchval("SELECT total_amount FROM debts WHERE user_id=$1", user)
+            if debt and debt >= config["max_debt_R"]:
+                raise Problem(402, "DEBT_LIMIT_REACHED")
             order = await c.fetchrow(
                 """INSERT INTO orders(id,offer_id,user_id,start_station_id,
-                price_per_hour,free_period_min,deposit,status) VALUES($1,$2,$3,$4,$5,$6,$7,'starting') RETURNING *""",
+                price_per_hour,free_period_min,deposit,status,buyout_limit) VALUES($1,$2,$3,$4,$5,$6,$7,'starting',$8) RETURNING *""",
                 uuid4(),
                 offer_id,
                 user,
@@ -202,13 +257,13 @@ class RentalService:
                 row["price_per_hour"],
                 row["free_period_min"],
                 row["deposit"],
+                row["buyout_limit"],
             )
             await c.execute("UPDATE offers SET status='consumed' WHERE id=$1", offer_id)
             await self.charge(c, order, "hold", order["deposit"], "deposit")
             return dict(order)
 
     async def info(self, user, order_id=None):
-        config = await self.sources.config()
         async with self.pool.acquire() as c:
             if order_id:
                 row = await c.fetchrow(
@@ -224,30 +279,9 @@ class RentalService:
                     raise Problem(404, "ORDER_NOT_FOUND")
                 return None
             row = dict(row)
-            paid = await c.fetchval(
-                "SELECT COALESCE(sum(amount),0) FROM charges WHERE order_id=$1 AND kind='final' AND status='succeeded'",
-                row["id"],
-            )
-            unsettled = await c.fetchval(
-                "SELECT count(*) FROM charges WHERE order_id=$1 AND status!='succeeded' AND NOT(kind='hold' AND status='failed')",
-                row["id"],
-            )
-            refund = await c.fetchval(
-                "SELECT 1 FROM charges WHERE order_id=$1 AND kind='refund' AND status='succeeded'",
-                row["id"],
-            )
-            reserve_failed = await c.fetchval(
-                "SELECT 1 FROM charges WHERE order_id=$1 AND kind='hold' AND status='failed'",
-                row["id"],
-            )
-            payment_status = (
-                "settled"
-                if row["status"] in ("closed", "bought_out")
-                and not unsettled
-                and (refund or reserve_failed)
-                else "pending"
-            )
-            amount = accrued(row, utcnow(), config["max_debt_R"])
+            paid = await self.net_paid(c, row["id"])
+            payment_status = "settled" if row["settled_at"] else "pending"
+            amount = accrued(row, utcnow(), row["buyout_limit"])
             return row | {
                 "accrued_amount": amount,
                 "paid_amount": int(paid),
@@ -261,50 +295,68 @@ class RentalService:
             }
 
     async def debt(self, user):
-        config = await self.sources.config()
         async with self.pool.acquire() as c:
             rows = await c.fetch(
-                """SELECT o.*,COALESCE(p.paid,0) paid FROM orders o LEFT JOIN
-                (SELECT order_id,sum(amount) paid FROM charges WHERE kind='final' AND status='succeeded'
-                GROUP BY order_id) p ON p.order_id=o.id WHERE o.user_id=$1""",
+                """SELECT o.*,p.paid FROM orders o CROSS JOIN LATERAL (
+                SELECT COALESCE(sum(CASE WHEN kind='final' THEN amount
+                 WHEN kind='compensation' THEN -amount ELSE 0 END),0) paid
+                FROM charges WHERE order_id=o.id AND status='succeeded') p WHERE o.user_id=$1""",
                 user,
             )
             return sum(
-                max(0, accrued(dict(o), utcnow(), config["max_debt_R"]) - int(o["paid"]))
-                for o in rows
+                max(0, accrued(dict(o), utcnow(), o["buyout_limit"]) - int(o["paid"])) for o in rows
             )
 
     async def returned(self, station_id, powerbank_id, returned_at):
-        config = await self.sources.config()
+        if returned_at > utcnow() + timedelta(seconds=5):
+            raise Problem(400, "INVALID_RETURN_TIME")
         async with self.pool.acquire() as c, c.transaction():
             order = await c.fetchrow(
                 """SELECT * FROM orders WHERE powerbank_id=$1
-                AND status IN ('active','closed','bought_out') ORDER BY created_at DESC LIMIT 1 FOR UPDATE""",
+                AND started_at<=$2 AND status IN ('active','closed','bought_out')
+                ORDER BY started_at DESC LIMIT 1 FOR UPDATE""",
                 powerbank_id,
+                returned_at,
             )
             if not order:
                 raise Problem(404, "POWERBANK_NOT_FOUND")
-            if order["status"] != "active":
-                return {"order_id": order["id"], "status": order["status"]}
-            if returned_at < order["started_at"] or returned_at > utcnow() + timedelta(seconds=5):
-                raise Problem(400, "INVALID_RETURN_TIME")
-            values = dict(order) | {"finished_at": returned_at}
-            amount = accrued(values, returned_at, config["max_debt_R"])
-            await c.execute(
-                """UPDATE orders SET status='closed',finished_at=$2,finish_station_id=$3,
-                accrued_amount=$4,total_amount=$4,next_charge_at=NULL,updated_at=now() WHERE id=$1""",
-                order["id"],
+            if order["status"] == "closed" and returned_at >= order["finished_at"]:
+                return {"order_id": order["id"], "status": "closed"}
+            if (
+                order["status"] == "bought_out"
+                and order["buyout_at"]
+                and returned_at >= order["buyout_at"]
+            ):
+                return {"order_id": order["id"], "status": "bought_out"}
+            amount = accrued(
+                dict(order) | {"status": "active", "finished_at": returned_at},
                 returned_at,
+                order["buyout_limit"],
+            )
+            status = "bought_out" if amount >= order["buyout_limit"] else "closed"
+            finished = (
+                order["buyout_at"] if status == "bought_out" and order["buyout_at"] else returned_at
+            )
+            updated = await c.fetchrow(
+                """UPDATE orders SET status=$2,finished_at=$3,finish_station_id=$4,
+                accrued_amount=$5,total_amount=$5,next_charge_at=NULL,bought_out=$6,
+                settled_at=NULL,updated_at=now() WHERE id=$1 RETURNING *""",
+                order["id"],
+                status,
+                finished,
                 station_id,
                 amount,
+                status == "bought_out",
             )
             await c.execute(
-                "UPDATE powerbanks SET status='in_station',station_id=$2,updated_at=now() WHERE id=$1",
+                "UPDATE powerbanks SET status=$2,station_id=$3,updated_at=now() WHERE id=$1",
                 powerbank_id,
+                "sold" if status == "bought_out" else "in_station",
                 station_id,
             )
+            await self.reconcile_closed(c, dict(updated))
             await self.update_debt(c, order["user_id"])
-            return {"order_id": order["id"], "status": "closed"}
+            return {"order_id": order["id"], "status": status}
 
     async def payment_result(self, result):
         config = await self.sources.config()
@@ -340,25 +392,11 @@ class RentalService:
                 and order["status"] == "starting"
             ):
                 await c.execute("UPDATE orders SET status='failed' WHERE id=$1", order_id)
-            if (
-                charge["kind"] == "hold"
-                and result["status"] == "succeeded"
-                and order["status"] in ("failed", "closed", "bought_out")
-            ):
-                await self.charge(c, order, "refund", 0, "deposit")
-            if order["started_at"]:
-                cost = accrued(dict(order), utcnow(), config["max_debt_R"])
+            # Historical prices are immutable. Active rentals use their own R snapshot.
+            order = dict(await c.fetchrow("SELECT * FROM orders WHERE id=$1", order_id))
+            if order["status"] == "active":
+                cost = accrued(order, utcnow(), order["buyout_limit"])
                 await c.execute("UPDATE orders SET accrued_amount=$2 WHERE id=$1", order_id, cost)
+            await self.reconcile_closed(c, order)
             await self.update_debt(c, order["user_id"])
-            await c.execute(
-                """UPDATE orders o SET settled_at=now() WHERE o.id=$1
-                AND o.status IN ('closed','failed','bought_out')
-                AND NOT EXISTS(SELECT 1 FROM charges WHERE order_id=o.id AND
-                  (status='pending' OR (kind IN ('final','refund') AND status='failed')))
-                AND (NOT EXISTS(SELECT 1 FROM charges WHERE order_id=o.id AND kind='hold' AND status='succeeded')
-                  OR EXISTS(SELECT 1 FROM charges WHERE order_id=o.id AND kind='refund' AND status='succeeded'))
-                AND o.accrued_amount<=COALESCE((SELECT sum(amount) FROM charges
-                    WHERE order_id=o.id AND kind='final' AND status='succeeded'),0)""",
-                order_id,
-            )
         return {"accepted": True}

@@ -23,15 +23,17 @@ class Jobs:
         self.connection = self.channel = None
         self.closed = False
         self.reconnect_at = 0
+        self._broker_connect_lock = asyncio.Lock()
 
     async def publish(self, payload):
-        if monotonic() < self.reconnect_at:
-            raise ConnectionError("broker backoff")
-        if self.connection is None or self.connection.is_closed:
-            self.connection = await aio_pika.connect_robust(self.rabbit_url, timeout=2)
-        if self.channel is None or self.channel.is_closed:
-            self.channel = await self.connection.channel(publisher_confirms=True)
-            await self.channel.declare_queue(QUEUE, durable=True)
+        async with self._broker_connect_lock:
+            if monotonic() < self.reconnect_at:
+                raise ConnectionError("broker backoff")
+            if self.connection is None or self.connection.is_closed:
+                self.connection = await aio_pika.connect_robust(self.rabbit_url, timeout=2)
+            if self.channel is None or self.channel.is_closed:
+                self.channel = await self.connection.channel(publisher_confirms=True)
+                await self.channel.declare_queue(QUEUE, durable=True)
         await self.channel.default_exchange.publish(
             aio_pika.Message(
                 json.dumps(payload).encode(),
@@ -44,59 +46,88 @@ class Jobs:
             timeout=2,
         )
 
-    async def tick(self):
+    async def _batch(self, ids, cfg, method):
+        semaphore = asyncio.Semaphore(4)
+
+        async def handle(item):
+            async with semaphore:
+                try:
+                    async with self.service.pool.acquire() as c, c.transaction():
+                        order = await c.fetchrow(
+                            "SELECT * FROM orders WHERE id=$1 FOR UPDATE SKIP LOCKED", item["id"]
+                        )
+                        if order:
+                            await method(c, dict(order), cfg)
+                            await c.execute(
+                                "UPDATE orders SET updated_at=now() WHERE id=$1", order["id"]
+                            )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    log.exception("rental_job_failed", extra={"order_id": str(item["id"])})
+
+        await asyncio.gather(*(handle(item) for item in ids))
+
+    async def issue_tick(self):
         cfg = await self.service.sources.config()
         async with self.service.pool.acquire() as c:
             ids = await c.fetch(
-                """SELECT o.id FROM orders o WHERE o.settled_at IS NULL AND (o.status='starting'
-                OR (o.status='active' AND (next_charge_at<=now() OR buyout_at<=now()))
-                OR EXISTS(SELECT 1 FROM charges ch WHERE ch.order_id=o.id AND
-                   (ch.status='pending' OR (ch.kind IN ('final','refund') AND ch.status='failed')))
-                OR (o.status IN ('closed','bought_out','failed') AND (
-                    (o.accrued_amount>COALESCE((SELECT sum(amount) FROM charges WHERE order_id=o.id AND kind='final' AND status='succeeded'),0)
-                     AND NOT EXISTS(SELECT 1 FROM charges WHERE order_id=o.id AND kind='final' AND status!='succeeded'))
-                    OR (EXISTS(SELECT 1 FROM charges WHERE order_id=o.id AND kind='hold' AND status='succeeded')
-                       AND NOT EXISTS(SELECT 1 FROM charges WHERE order_id=o.id AND kind='refund'))))
-                ) ORDER BY o.updated_at LIMIT 500"""
+                "SELECT id FROM orders WHERE status='starting' ORDER BY updated_at LIMIT 100"
             )
-        # Reconcile callbacks outside order locks (callback itself locks the order).
+        await self._batch(ids, cfg, self.issue)
+
+    async def billing_tick(self):
+        cfg = await self.service.sources.config()
         async with self.service.pool.acquire() as c:
+            ids = await c.fetch("""SELECT id FROM orders WHERE settled_at IS NULL AND
+                (status IN ('closed','bought_out','failed') OR
+                 (status='active' AND (next_charge_at<=now() OR buyout_at<=now() OR EXISTS(SELECT 1 FROM charges ch WHERE ch.order_id=orders.id AND ch.status='failed' AND ch.next_retry_at<=now()))))
+                ORDER BY updated_at LIMIT 500""")
+        await self._batch(ids, cfg, self.process)
+
+    async def dispatch_tick(self):
+        cfg = await self.service.sources.config()
+        async with self.service.pool.acquire() as c:
+            ids = await c.fetch("""SELECT o.id FROM orders o WHERE EXISTS(
+                SELECT 1 FROM charges WHERE order_id=o.id AND status='pending')
+                ORDER BY o.updated_at LIMIT 100""")
+        await self._batch(ids, cfg, self.dispatch)
+
+    async def reconcile_tick(self):
+        cfg = await self.service.sources.config()
+        async with self.service.pool.acquire() as c, c.transaction():
             unknown = await c.fetch(
-                "SELECT * FROM charges WHERE status='pending' AND published_at < $1 ORDER BY published_at LIMIT 100",
+                """WITH due AS (
+                SELECT id FROM charges WHERE status='pending' AND published_at<$1
+                  AND (next_check_at IS NULL OR next_check_at<=now())
+                ORDER BY published_at LIMIT 100 FOR UPDATE SKIP LOCKED)
+                UPDATE charges ch SET next_check_at=$2 FROM due WHERE ch.id=due.id RETURNING ch.*""",
                 utcnow() - timedelta(seconds=cfg["callback_timeout"]),
+                utcnow() + timedelta(seconds=cfg["callback_timeout"]),
             )
-        for charge in unknown:
-            try:
-                result = await self.service.sources.request(
-                    "payments", "GET", f"/operations/{operation_id(charge)}"
-                )
-                if result["status"] in ("succeeded", "failed"):
-                    await self.service.payment_result(result)
-            except SourceUnavailable:
-                pass
+        semaphore = asyncio.Semaphore(4)
 
-        for item in ids:
-            try:
-                async with self.service.pool.acquire() as c, c.transaction():
-                    order = await c.fetchrow(
-                        "SELECT * FROM orders WHERE id=$1 FOR UPDATE SKIP LOCKED", item["id"]
+        async def check(charge):
+            async with semaphore:
+                try:
+                    result = await self.service.sources.request(
+                        "payments", "GET", f"/operations/{operation_id(charge)}"
                     )
-                    if not order:
-                        continue
-                    await self.process(c, dict(order), cfg)
-                    await c.execute("UPDATE orders SET updated_at=now() WHERE id=$1", order["id"])
-                async with self.service.pool.acquire() as c, c.transaction():
-                    order = await c.fetchrow(
-                        "SELECT * FROM orders WHERE id=$1 FOR UPDATE SKIP LOCKED", item["id"]
-                    )
-                    if order:
-                        await self.dispatch(c, dict(order), cfg)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                log.exception("rental_job_failed", extra={"order_id": str(item["id"])})
+                    if result["status"] in ("succeeded", "failed"):
+                        await self.service.payment_result(result)
+                except SourceUnavailable:
+                    pass
 
-    async def process(self, c, order, cfg):
+        await asyncio.gather(*(check(ch) for ch in unknown))
+
+    async def tick(self):
+        # Deterministic helper for integration tests. Production loops are independent.
+        await self.reconcile_tick()
+        await self.issue_tick()
+        await self.billing_tick()
+        await self.dispatch_tick()
+
+    async def issue(self, c, order, cfg):
         now = utcnow()
         hold = await c.fetchrow(
             "SELECT * FROM charges WHERE order_id=$1 AND kind='hold'", order["id"]
@@ -137,7 +168,7 @@ class Jobs:
                     started
                     + timedelta(
                         seconds=order["free_period_min"] * 60
-                        + cfg["max_debt_R"] * 3600 / order["price_per_hour"]
+                        + order["buyout_limit"] * 3600 / order["price_per_hour"]
                     )
                     if order["price_per_hour"]
                     else None,
@@ -150,7 +181,7 @@ class Jobs:
                     buyout_at=started
                     + timedelta(
                         seconds=order["free_period_min"] * 60
-                        + cfg["max_debt_R"] * 3600 / order["price_per_hour"]
+                        + order["buyout_limit"] * 3600 / order["price_per_hour"]
                     )
                     if order["price_per_hour"]
                     else None,
@@ -164,56 +195,51 @@ class Jobs:
             elif result["status"] == "failed":
                 await c.execute("UPDATE orders SET status='failed' WHERE id=$1", order["id"])
                 order["status"] = "failed"
+
+    async def process(self, c, order, cfg):
+        now = utcnow()
         if order["status"] == "active":
-            amount = accrued(order, now, cfg["max_debt_R"])
+            amount = accrued(order, now, order["buyout_limit"])
             await c.execute("UPDATE orders SET accrued_amount=$2 WHERE id=$1", order["id"], amount)
             order["accrued_amount"] = amount
-            if amount >= cfg["max_debt_R"]:
+            if amount >= order["buyout_limit"]:
                 await c.execute(
                     """UPDATE orders SET status='bought_out',bought_out=true,
                     finished_at=$2,total_amount=$3,next_charge_at=NULL WHERE id=$1""",
                     order["id"],
-                    now,
+                    order["buyout_at"] or now,
                     amount,
                 )
                 await c.execute(
                     "UPDATE powerbanks SET status='sold' WHERE id=$1", order["powerbank_id"]
                 )
-                order.update(status="bought_out", finished_at=now)
+                order.update(status="bought_out", finished_at=order["buyout_at"] or now)
             await self.service.update_debt(c, order["user_id"])
-        charges = await c.fetch(
-            "SELECT * FROM charges WHERE order_id=$1 ORDER BY created_at", order["id"]
-        )
-        finals = [ch for ch in charges if ch["kind"] == "final"]
-        unpaid = [ch for ch in finals if ch["status"] != "succeeded"]
-        due = order["status"] in ("closed", "bought_out") or (
-            order["status"] == "active" and order["next_charge_at"] <= now
-        )
-        if due and not unpaid:
-            paid = sum(ch["amount"] for ch in finals)
-            amount = max(0, order["accrued_amount"] - paid)
-            if amount:
-                await self.service.charge(
-                    c, order, "final", amount, f"accrued:{order['accrued_amount']}"
-                )
-            if order["status"] == "active":
+        order = dict(await c.fetchrow("SELECT * FROM orders WHERE id=$1", order["id"]))
+        if order["status"] in ("closed", "bought_out", "failed"):
+            await self.service.reconcile_closed(c, order)
+        elif order["status"] == "active" and order["next_charge_at"] <= now:
+            unpaid = await c.fetchval(
+                "SELECT 1 FROM charges WHERE order_id=$1 AND kind='final' AND status IN ('pending','failed')",
+                order["id"],
+            )
+            if not unpaid:
+                paid = await self.service.net_paid(c, order["id"])
+                amount = max(0, order["accrued_amount"] - paid)
+                if amount:
+                    await self.service.charge(
+                        c, order, "final", amount, f"accrued:{order['accrued_amount']}"
+                    )
                 await c.execute(
                     "UPDATE orders SET next_charge_at=$2 WHERE id=$1",
                     order["id"],
                     now + timedelta(seconds=cfg["billing_period"]),
                 )
-        if order["status"] in ("closed", "bought_out", "failed") and hold["status"] == "succeeded":
-            pending = await c.fetchval(
-                "SELECT 1 FROM charges WHERE order_id=$1 AND kind='final' AND status='pending'",
-                order["id"],
-            )
-            if not pending:
-                await self.service.charge(c, order, "refund", 0, "deposit")
         # Retry only definitive failures. An unknown outcome reuses its existing attempt ID.
         await c.execute(
             """UPDATE charges SET status='pending',attempts=attempts+1,
-            published_at=NULL,next_retry_at=NULL WHERE order_id=$1 AND status='failed'
-            AND next_retry_at<=$2 AND kind IN ('final','refund')""",
+            published_at=NULL,next_retry_at=NULL,next_check_at=NULL WHERE order_id=$1 AND status='failed'
+            AND next_retry_at<=$2 AND kind IN ('final','refund','compensation')""",
             order["id"],
             now,
         )
@@ -238,6 +264,7 @@ class Jobs:
                 "hold": "reserve_deposit",
                 "final": "charge_payment",
                 "refund": "release_deposit",
+                "compensation": "refund_payment",
             }[charge["kind"]]
             payload = {
                 "command": cmd,
@@ -256,15 +283,25 @@ class Jobs:
                 break
             await c.execute("UPDATE charges SET published_at=$2 WHERE id=$1", charge["id"], now)
 
-    async def run(self):
+    async def _loop(self, action):
         while not self.closed:
             try:
-                await self.tick()
+                await action()
             except asyncio.CancelledError:
                 raise
             except Exception:
                 log.exception("scheduler_tick_failed")
             await asyncio.sleep(0.25)
+
+    async def run(self):
+        async with asyncio.TaskGroup() as group:
+            for action in (
+                self.issue_tick,
+                self.billing_tick,
+                self.dispatch_tick,
+                self.reconcile_tick,
+            ):
+                group.create_task(self._loop(action))
 
     async def close(self):
         self.closed = True

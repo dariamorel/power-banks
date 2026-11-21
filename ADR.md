@@ -131,7 +131,7 @@ stations, tariffs, users, configs - внешние источники истин
 | `configs`          | `key` PK, `value jsonb`, `updated_at`                                                                                                                                                                                                                                                                           | последняя известная конфигурация (`offer_ttl`, `billing_period`, `debt_limit`, `last_banks_increase`), что есть запасной вариант кэша (NFR-07) |
 | `offers`           | `id` PK, `user_id`, `station_id`, `tariff_id`, `price_per_hour`, `free_period_min`, `deposit`, `status(active/consumed/expired/cancelled)`, `created_at`, `expires_at`                                                                                                                                          | `POST /v1/offers`, `GET /v1/offers/{id}`, `DELETE`; цена фиксируется в оффере (FR-01/02/03)                                                    |
 | `orders`           | `id` PK, `user_id`, `offer_id` UNIQUE, `powerbank_id`, `start_station_id`, `finish_station_id`, `price_per_hour`, `free_period_min`, `deposit`, `status(starting/active/closed/failed/bought_out)`, `started_at`, `finished_at`, `accrued_amount`, `total_amount`, `next_charge_at`, `bought_out`, `updated_at` | `POST /v1/offers/{offerId}/orders`, `GET /v1/orders/current`; FR-05/06/07/10                                                                   |
-| `charges`          | `id` PK, `order_id`, `user_id`, `hold_id`, `kind(hold/final/refund)`, `amount`, `period_key`, `status(pending/succeeded/failed)`, `attempts`, `next_retry_at`, `created_at`; UNIQUE(`order_id`,`kind`,`period_key`)                                                                                                        | один платеж на период аренды, повторные попытки, долг (FR-07/08/09)                                                                            |
+| `charges`          | `id` PK, `order_id`, `user_id`, `hold_id`, `kind(hold/final/refund/compensation)`, `amount`, `period_key`, `status(pending/succeeded/failed/cancelled)`, `attempts`, `next_retry_at`, `created_at`; UNIQUE(`order_id`,`kind`,`period_key`)                                                                                                        | один платеж на период аренды, повторные попытки, долг (FR-07/08/09)                                                                            |
 | `debts`            | `user_id` PK, `total_amount`, `updated_at`                                                                                                                                                                                                                                                                      | быстрый ответ `GET /v1/me/debt` (FR-08)                                                                                                        |
 | `idempotency_keys` | `key`, `user_id`, `endpoint`, `request_hash`, `response_code`, `response_body jsonb`, `created_at`, `expires_at`; UNIQUE(`user_id`,`endpoint`,`key`)                                                                                                                                                            | повторный запрос клиента отдает сохраненный ответ (NFR-04)                                                                                     |
 | `outbox`           | `id`, `aggregate_id`, `event_type`, `payload jsonb`, `created_at`, `published_at`, `attempts`                                                                                                                                                                                                                   | события, записанные в ту же транзакцию, что и заказ                                                                                            |
@@ -230,6 +230,7 @@ Payments → POST /internal/payment-results → Backend
 | `reserve_deposit` | зарезервировать залог без списания | `kind='hold'`, `period_key='deposit'` |
 | `charge_payment` | списать сумму: сначала из залога этой аренды, затем со свободного баланса | `kind='final'`, `period_key=<период>` |
 | `release_deposit` | освободить неиспользованный остаток залога | `kind='refund'`, `period_key='deposit'` |
+| `refund_payment` | вернуть уже списанную переплату при позднем возврате ПБ | `kind='compensation'`, ключ окончательного расчёта |
 
 При нехватке средств — отказ без частичного списания. Поля команды: `operation_id` (ID попытки: `charges.id` + `attempt_no`), `order_id`, `user_id`, сумма в копейках, при необходимости `hold_id`. Валюта одна (рубли), отдельного поля не храним.
 
@@ -331,3 +332,18 @@ Callback и ответ резервного GET с тем же `operation_id` у
 | Платежи недоступны (отложенное списание) | `POST /v1/offers/{id}/orders` | `201` | `{"payment_status": "deferred"}` |
 | Конфиг недоступен (работа на умолчаниях) | Любая | `200` | Штатный ответ (без флагов) |
 | `users` недоступен (жадный прайсинг) | `POST /v1/offers` | `201` | `{"pricing_mode": "greedy"}` |
+
+
+## Уточнения реализации после проверки отказов
+
+- Порог `buyout_limit` фиксируется в оффере и заказе. Изменение config не меняет завершённые расчёты.
+- Возврат учитывается по физическому `returned_at`. Если он произошёл до выкупа, запоздалый callback отменяет ошибочный выкуп. Переплата возвращается командой `refund_payment`; `release_deposit` освобождает только оставшийся залог. Неизвестные попытки не изменяются, их результат сначала выясняется, затем выполняется компенсация. Расчёты завершены только когда списано минус возвращено равно итоговой стоимости.
+- Выдача, биллинг, публикация команд и сверка платежей выполняются независимыми циклами с ограниченной конкурентностью. Для резервного GET используется `next_check_at`, чтобы не опрашивать одну операцию на каждом проходе.
+- Долг повторно проверяется в транзакции старта, включая заранее созданный оффер. Агрегация ограничена заказами конкретного пользователя, по `orders.user_id` есть индекс.
+
+### Целевые задержки для локального стенда
+
+Это инженерные цели, а не числа из ДЗ и не подтверждённые результаты замеров.
+При 10 новых арендах/с и 10 просмотрах на аренду: p95 создания оффера и принятия заказа ≤500 мс, чтения текущей/итоговой аренды ≤200 мс, физического возврата через stations ≤500 мс. От принятия пользователем решения арендовать (отправки POST старта) до подтверждения выдачи — p95 ≤5 с, с очередью и резервом залога.
+
+Машиночитаемые пороги — `config/latency_slo.json`; `scripts/emulate.py` возвращает ненулевой код при превышении. Профиль оборудования и фактические показатели фиксируются в отчёте прогона. Соблюдение целей под нагрузкой пока не подтверждено полным Docker/RabbitMQ-прогоном.

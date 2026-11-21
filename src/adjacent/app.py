@@ -189,7 +189,12 @@ def station(id: str):
     require("stations")
     with state() as data:
         slots = deepcopy(get_station(data, id))
-    return {"id": id, "tariff_id": "tariff18", "location": "Test station", "slots": slots}
+    return {
+        "id": id,
+        "tariff_id": data.get("station_tariffs", {}).get(id, "tariff18"),
+        "location": "Test station",
+        "slots": slots,
+    }
 
 
 class Eject(BaseModel):
@@ -288,7 +293,6 @@ def return_bank(body: ReturnBank, x_service_token: str = Header(default="")):
                 if slot.get("powerbank_id") == body.powerbank_id:
                     slot["powerbank_id"] = None
                     slot["empty"] = True
-            data.setdefault("returns", {}).pop(slot["powerbank_id"], None)
         target = get_station(data, event["station_id"])
         slot = next((slot for slot in target if slot["empty"]), None)
         if slot is None:
@@ -300,3 +304,16 @@ def return_bank(body: ReturnBank, x_service_token: str = Header(default="")):
             powerbank_id=body.powerbank_id,
         )
     return response.json()
+
+
+class StationTariff(BaseModel):
+    tariff_id: str
+
+
+@app.put("/internal/stations/{station_id}/tariff")
+def station_tariff(station_id: str, body: StationTariff, x_service_token: str = Header(default="")):
+    authorize(x_service_token)
+    require("stations")
+    with state() as data:
+        data.setdefault("station_tariffs", {})[station_id] = body.tariff_id
+    return {"updated": True}
