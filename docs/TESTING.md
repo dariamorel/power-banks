@@ -1,7 +1,7 @@
 # Проверка реализации команды 8
 
 21 ноября 2026. Настоящий Docker-стенд: 6 Python-приложений, PostgreSQL 16 и RabbitMQ 4.
-Colima, Linux arm64, 4 CPU, 6 ГБ RAM. Источники размещены отдельно от backend.
+Среда замеров: Linux arm64, 4 CPU, 6 ГБ RAM. Источники размещены отдельно от backend.
 HTTP и AMQP в нагрузочных проверках не заменялись тестовыми транспортами.
 
 [Каждый FR/NFR и пункт ДЗ: тест и команда запуска](REQUIREMENTS_TESTS.md).
@@ -94,12 +94,11 @@ p95 в миллисекундах. Пороги — выбранные кома�
 ## Повторение
 
 ```sh
-export COMPOSE_PROJECT_NAME=powerbank-hw
-docker compose up --build -d --wait
+uv run --no-dev python scripts/stack.py up
 uv run pytest -q
-uv run python scripts/verify_stack.py
-uv run python scripts/emulate.py --rps 10 --seconds 30 --views 10
-uv run python scripts/emulate.py --rps 10 --seconds 10 --views 10 --accelerated --rental-seconds 3 --debt-scenario
+uv run --no-dev --env-file .env python scripts/verify_stack.py
+uv run --no-dev --env-file .env python scripts/emulate.py --rps 10 --seconds 30 --views 10
+uv run --no-dev --env-file .env python scripts/emulate.py --rps 10 --seconds 10 --views 10 --accelerated --rental-seconds 3 --debt-scenario
 ```
 
 Проверки отказов предназначены для отдельного тестового проекта. Они возвращают
