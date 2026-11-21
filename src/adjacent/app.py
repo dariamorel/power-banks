@@ -6,7 +6,6 @@ Run one process per ROLE. No access to the rental PostgreSQL database.
 import asyncio
 import contextlib
 import fcntl
-import json
 import os
 import secrets
 import time
@@ -15,6 +14,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 
+import orjson
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
@@ -55,6 +55,15 @@ app = FastAPI(title=f"Powerbank {os.getenv('ROLE', 'stations')} mock", lifespan=
 ROLE = os.getenv("ROLE", "stations")
 STATE = Path(os.getenv("STATE_FILE", f"/tmp/powerbank-{ROLE}.json"))
 TOKEN = os.getenv("SERVICE_TOKEN", "local-development-only")
+_STATE_CACHE = {}
+
+
+def state_version():
+    try:
+        info = STATE.stat()
+        return info.st_ino, info.st_mtime_ns, info.st_size
+    except FileNotFoundError:
+        return None
 
 
 @contextmanager
@@ -62,29 +71,56 @@ def state():
     STATE.parent.mkdir(parents=True, exist_ok=True)
     with STATE.with_suffix(".lock").open("a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        data = (
-            json.loads(STATE.read_text())
-            if STATE.exists()
-            else {
-                "operations": {},
-                "stations": {},
-                "settings": deepcopy(DEFAULT_CONFIG),
-                "offline": False,
-                "delay_ms": 0,
-            }
+        key = str(STATE.resolve())
+        version = state_version()
+        cached = _STATE_CACHE.get(key)
+        previous = (
+            cached[1]
+            if cached and cached[0] == version
+            else (STATE.read_bytes() if version else None)
         )
+        data = (
+            cached[2]
+            if cached and cached[0] == version
+            else (
+                orjson.loads(previous)
+                if previous is not None
+                else {
+                    "operations": {},
+                    "stations": {},
+                    "settings": deepcopy(DEFAULT_CONFIG),
+                    "offline": False,
+                    "delay_ms": 0,
+                }
+            )
+        )
+        saved = False
         try:
             yield data
         except BaseException:
+            _STATE_CACHE.pop(
+                key, None
+            )  # Discard any in-memory mutations of a rolled-back operation.
             raise
         else:
+            serialized = orjson.dumps(data)
+            if serialized == previous:
+                _STATE_CACHE[key] = (version, serialized, data)
+                saved = True
+                return  # Reads do not rewrite/fsync the complete mock journal.
             temp = STATE.with_suffix(".tmp")
-            with temp.open("w") as f:
-                json.dump(data, f)
+            with temp.open("wb") as f:
+                f.write(serialized)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(temp, STATE)
+            _STATE_CACHE[key] = (state_version(), serialized, data)
+            if len(_STATE_CACHE) > 32:
+                _STATE_CACHE.pop(next(iter(_STATE_CACHE)))
+            saved = True
         finally:
+            if not saved:
+                _STATE_CACHE.pop(key, None)
             fcntl.flock(lock, fcntl.LOCK_UN)
 
 
@@ -294,7 +330,11 @@ def return_bank(body: ReturnBank, x_service_token: str = Header(default="")):
                     slot["powerbank_id"] = None
                     slot["empty"] = True
         target = get_station(data, event["station_id"])
-        slot = next((slot for slot in target if slot["empty"]), None)
+        # An empty physical slot may still identify an outstanding rental.
+        # Preserve that identity until its own return has been delivered.
+        slot = next(
+            (slot for slot in target if slot["empty"] and not slot.get("powerbank_id")), None
+        )
         if slot is None:
             slot = {"index": len(target) + 1}
             target.append(slot)
