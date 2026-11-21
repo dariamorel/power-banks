@@ -57,6 +57,7 @@ app = FastAPI(title="Powerbank Rental", lifespan=lifespan)
 async def metrics_and_limit(request: Request, call_next):
     global active
     if active >= LIMIT:
+        REQUESTS.labels(request.method, "overloaded", "429").inc()
         return JSONResponse({"error": "OVERLOADED"}, status_code=429, headers={"Retry-After": "1"})
     active += 1
     begin = time.monotonic()

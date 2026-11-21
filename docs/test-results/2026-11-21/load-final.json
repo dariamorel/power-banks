@@ -1,0 +1,334 @@
+{
+  "run_id": "46e32841-e634-4d42-aaea-8839d4168d14",
+  "slo_violations": {},
+  "slo_limits_ms": {
+    "offer": 500,
+    "start": 500,
+    "status": 200,
+    "view": 200,
+    "final": 200,
+    "return": 500,
+    "issuance_total": 5000
+  },
+  "arrival_rps": 10.0,
+  "arrival_seconds": 30,
+  "views_per_rental": 10,
+  "elapsed_seconds": 32.16421062499285,
+  "observed_offer_arrival_rps": 9.999893265142187,
+  "requests_per_second": {
+    "0": {
+      "offer": 10,
+      "start": 10,
+      "status": 51,
+      "view": 5
+    },
+    "1": {
+      "offer": 10,
+      "start": 10,
+      "status": 59,
+      "view": 95,
+      "return": 2,
+      "final": 3
+    },
+    "2": {
+      "offer": 10,
+      "view": 88,
+      "final": 60,
+      "start": 10,
+      "status": 71,
+      "return": 13
+    },
+    "3": {
+      "offer": 10,
+      "final": 39,
+      "start": 10,
+      "status": 74,
+      "view": 98,
+      "return": 8
+    },
+    "4": {
+      "offer": 10,
+      "view": 108,
+      "status": 66,
+      "final": 56,
+      "start": 10,
+      "return": 11
+    },
+    "5": {
+      "offer": 10,
+      "final": 50,
+      "status": 86,
+      "start": 10,
+      "view": 83,
+      "return": 7
+    },
+    "6": {
+      "offer": 10,
+      "start": 10,
+      "view": 119,
+      "status": 65,
+      "return": 11,
+      "final": 39
+    },
+    "7": {
+      "offer": 10,
+      "status": 71,
+      "view": 92,
+      "return": 10,
+      "start": 10,
+      "final": 58
+    },
+    "8": {
+      "offer": 10,
+      "return": 10,
+      "view": 103,
+      "start": 10,
+      "status": 71,
+      "final": 42
+    },
+    "9": {
+      "offer": 10,
+      "start": 10,
+      "status": 76,
+      "return": 11,
+      "view": 91,
+      "final": 43
+    },
+    "10": {
+      "offer": 10,
+      "view": 103,
+      "status": 73,
+      "final": 38,
+      "start": 10,
+      "return": 8
+    },
+    "11": {
+      "offer": 10,
+      "view": 111,
+      "start": 10,
+      "final": 45,
+      "status": 67,
+      "return": 12
+    },
+    "12": {
+      "offer": 10,
+      "start": 10,
+      "final": 57,
+      "status": 69,
+      "view": 94,
+      "return": 11
+    },
+    "13": {
+      "offer": 10,
+      "view": 99,
+      "start": 10,
+      "status": 70,
+      "final": 41,
+      "return": 10
+    },
+    "14": {
+      "offer": 10,
+      "final": 44,
+      "return": 9,
+      "start": 10,
+      "status": 79,
+      "view": 92
+    },
+    "15": {
+      "offer": 10,
+      "start": 10,
+      "view": 104,
+      "status": 75,
+      "final": 37,
+      "return": 8
+    },
+    "16": {
+      "offer": 10,
+      "view": 110,
+      "return": 12,
+      "start": 10,
+      "status": 66,
+      "final": 54
+    },
+    "17": {
+      "offer": 10,
+      "view": 98,
+      "status": 68,
+      "start": 10,
+      "final": 43,
+      "return": 9
+    },
+    "18": {
+      "offer": 10,
+      "start": 10,
+      "final": 44,
+      "view": 94,
+      "status": 70,
+      "return": 11
+    },
+    "19": {
+      "offer": 10,
+      "view": 86,
+      "final": 59,
+      "start": 10,
+      "status": 86,
+      "return": 10
+    },
+    "20": {
+      "offer": 10,
+      "start": 10,
+      "view": 129,
+      "status": 59,
+      "final": 25,
+      "return": 9
+    },
+    "21": {
+      "offer": 10,
+      "view": 85,
+      "final": 76,
+      "status": 68,
+      "return": 12,
+      "start": 10
+    },
+    "22": {
+      "offer": 10,
+      "status": 71,
+      "view": 101,
+      "start": 10,
+      "final": 37,
+      "return": 8
+    },
+    "23": {
+      "offer": 10,
+      "view": 103,
+      "status": 69,
+      "start": 10,
+      "final": 49,
+      "return": 11
+    },
+    "24": {
+      "offer": 10,
+      "view": 92,
+      "status": 74,
+      "start": 10,
+      "final": 43,
+      "return": 10
+    },
+    "25": {
+      "offer": 10,
+      "view": 104,
+      "status": 75,
+      "final": 49,
+      "start": 10,
+      "return": 10
+    },
+    "26": {
+      "offer": 10,
+      "view": 91,
+      "start": 10,
+      "status": 82,
+      "final": 53,
+      "return": 11
+    },
+    "27": {
+      "offer": 10,
+      "final": 39,
+      "start": 10,
+      "status": 83,
+      "view": 98,
+      "return": 7
+    },
+    "28": {
+      "offer": 10,
+      "view": 115,
+      "start": 10,
+      "status": 67,
+      "final": 49,
+      "return": 12
+    },
+    "29": {
+      "offer": 10,
+      "status": 73,
+      "start": 10,
+      "final": 56,
+      "view": 93,
+      "return": 8
+    },
+    "30": {
+      "view": 100,
+      "return": 11,
+      "final": 40,
+      "status": 21
+    },
+    "31": {
+      "view": 16,
+      "return": 8,
+      "final": 34
+    },
+    "32": {
+      "final": 2
+    }
+  },
+  "totals": {
+    "offer:201": 300,
+    "start:201": 300,
+    "status:200": 2155,
+    "view:200": 3000,
+    "return:200": 300,
+    "final:200": 1404,
+    "completed_rentals": 300
+  },
+  "errors": {},
+  "rental_failures": [],
+  "latency_ms": {
+    "offer": {
+      "count": 300,
+      "p50": 16.77512499736622,
+      "p95": 70.66750002559274,
+      "p99": 93.46141602145508,
+      "max": 112.71004198351875
+    },
+    "start": {
+      "count": 300,
+      "p50": 13.146209006663412,
+      "p95": 56.4502920024097,
+      "p99": 75.14050003373995,
+      "max": 87.24087500013411
+    },
+    "status": {
+      "count": 2155,
+      "p50": 4.234375024680048,
+      "p95": 9.048207954037935,
+      "p99": 12.302667018957436,
+      "max": 24.021249962970614
+    },
+    "issuance_total": {
+      "count": 300,
+      "p50": 655.5066250148229,
+      "p95": 949.4697090121917,
+      "p99": 970.8253329736181,
+      "max": 1079.6204160433263
+    },
+    "view": {
+      "count": 3000,
+      "p50": 4.482083022594452,
+      "p95": 9.01216600323096,
+      "p99": 12.288167024962604,
+      "max": 25.45716700842604
+    },
+    "return": {
+      "count": 300,
+      "p50": 42.053624987602234,
+      "p95": 82.894540973939,
+      "p99": 99.58895901218057,
+      "max": 135.43754199054092
+    },
+    "final": {
+      "count": 1404,
+      "p50": 4.318709019571543,
+      "p95": 8.879542001523077,
+      "p99": 13.05612496798858,
+      "max": 31.788833031896502
+    }
+  }
+}

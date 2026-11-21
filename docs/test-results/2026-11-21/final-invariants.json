@@ -1,0 +1,19 @@
+{
+  "load-final": {
+    "statuses": {
+      "closed": 300
+    },
+    "unsettled": 0
+  },
+  "load-accelerated": {
+    "statuses": {
+      "closed": 101
+    },
+    "unsettled": 0
+  },
+  "queue": {
+    "messages_ready": 0,
+    "messages_unacknowledged": 0,
+    "consumers": 1
+  }
+}

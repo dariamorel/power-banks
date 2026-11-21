@@ -9,6 +9,7 @@
 
 ```sh
 cp .env.example .env
+export COMPOSE_PROJECT_NAME=powerbank-hw
 uv sync --frozen --python 3.12
 docker compose up --build -d
 curl http://localhost:8000/health
@@ -82,10 +83,12 @@ Stations отправит backend время физического возвра
 ```sh
 uv run pytest -q
 uv run ruff check src tests scripts
+uv run python scripts/verify_stack.py
 uv run python scripts/emulate.py --rps 10 --seconds 30 --views 10
 ```
 
-Эмулятор отправляет новые аренды с постоянной частотой, а не ждёт завершения
+Проверка `verify_stack.py` временно останавливает сервисы тестового проекта и меняет
+параметры заглушек, затем восстанавливает их. Эмулятор отправляет новые аренды с постоянной частотой, а не ждёт завершения
 предыдущей. Отчёты: `reports/load.json`, `reports/load.html` (график p95).
 Для ускоренного теста регулярных списаний на **отдельном чистом тестовом стенде**:
 

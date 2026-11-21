@@ -2,10 +2,13 @@
 
 import hashlib
 import json
+import logging
 from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
 from rental.domain import accrued, price
+
+log = logging.getLogger(__name__)
 
 
 def utcnow():
@@ -399,4 +402,11 @@ class RentalService:
                 await c.execute("UPDATE orders SET accrued_amount=$2 WHERE id=$1", order_id, cost)
             await self.reconcile_closed(c, order)
             await self.update_debt(c, order["user_id"])
+        log.info(
+            "payment_result order_id=%s operation_id=%s kind=%s status=%s",
+            order_id,
+            result["operation_id"],
+            charge["kind"],
+            result["status"],
+        )
         return {"accepted": True}

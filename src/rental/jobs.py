@@ -30,7 +30,9 @@ class Jobs:
             if monotonic() < self.reconnect_at:
                 raise ConnectionError("broker backoff")
             if self.connection is None or self.connection.is_closed:
-                self.connection = await aio_pika.connect_robust(self.rabbit_url, timeout=2)
+                # The durable dispatcher owns reconnects. A half-restored robust
+                # channel must not keep every later publication on a stale exchange.
+                self.connection = await aio_pika.connect(self.rabbit_url, timeout=2)
             if self.channel is None or self.channel.is_closed:
                 self.channel = await self.connection.channel(publisher_confirms=True)
                 await self.channel.declare_queue(QUEUE, durable=True)
@@ -246,6 +248,8 @@ class Jobs:
 
     async def dispatch(self, c, order, cfg):
         # Charges were committed before publication. A lost confirm only causes redelivery.
+        if monotonic() < self.reconnect_at:
+            return  # Waiting must not move the retry deadline forward again.
         now = utcnow()
         hold = await c.fetchrow(
             "SELECT * FROM charges WHERE order_id=$1 AND kind='hold'", order["id"]
@@ -276,9 +280,17 @@ class Jobs:
             }
             try:
                 await self.publish(payload)
-            except Exception:
+            except Exception as exc:
                 self.reconnect_at = monotonic() + 2
-                log.warning("payment_publication_deferred")
+                async with self._broker_connect_lock:
+                    connection, self.connection = self.connection, None
+                    self.channel = None
+                    if connection:
+                        try:
+                            await asyncio.wait_for(connection.close(), timeout=2)
+                        except Exception:
+                            log.warning("failed_broker_connection_close")
+                log.warning("payment_publication_deferred: %s", exc)
                 # This transaction must still commit issuance/accrual even if the broker is down.
                 break
             await c.execute("UPDATE charges SET published_at=$2 WHERE id=$1", charge["id"], now)

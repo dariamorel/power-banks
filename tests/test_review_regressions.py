@@ -9,6 +9,7 @@ from test_rental import accepted, active, age, deliver
 
 from adjacent import app as stations
 from adjacent.payments import execute
+from rental import jobs
 from rental.service import Problem
 from rental.sources import SourceUnavailable
 
@@ -184,7 +185,7 @@ async def test_payment_timeouts_cannot_block_issuance_loop(system, monkeypatch):
         await reconcile
 
 
-async def test_compensation_retry_after_provider_outage(system):
+async def test_compensation_retry_after_provider_outage(system, monkeypatch):
     s, j, w = system
     order = await active(s, j)
     await age(s, order, 100)
@@ -197,5 +198,25 @@ async def test_compensation_retry_after_provider_outage(system):
     await j.tick()
     assert (await s.info("alice", order["id"]))["payment_status"] == "pending"
     j.offline = False
+    after_backoff = j.reconnect_at + 0.1
+    monkeypatch.setattr(jobs, "monotonic", lambda: after_backoff)
     await drain(s, j)
     assert (await s.info("alice", order["id"]))["paid_amount"] == 10
+
+
+async def test_broker_backoff_deadline_does_not_slide_on_every_tick(system, monkeypatch):
+    s, j, _ = system
+    now = [100.0]
+    monkeypatch.setattr(jobs, "monotonic", lambda: now[0])
+    offer = await s.create_offer("backoff-user", "station", "backoff-key")
+    await s.start("backoff-user", UUID(offer["id"]))
+    j.offline = True
+    await j.dispatch_tick()
+    assert j.reconnect_at == 102.0
+    for now[0] in (100.25, 100.5, 101.0, 101.75):
+        await j.dispatch_tick()
+        assert j.reconnect_at == 102.0
+    j.offline = False
+    now[0] = 102.1
+    await j.dispatch_tick()
+    assert len(j.messages) == 1

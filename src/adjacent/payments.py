@@ -22,6 +22,7 @@ from adjacent.app import TOKEN, authorize, state
 from rental.jobs import QUEUE
 
 log = logging.getLogger(__name__)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
 
 def execute(command):
@@ -111,7 +112,7 @@ def execute(command):
 async def receive(message):
     try:
         command = json.loads(message.body)
-        await asyncio.to_thread(execute, command)
+        result = await asyncio.to_thread(execute, command)
     except (ValueError, TypeError, KeyError):
         log.exception("invalid_payment_command")
         await message.reject(requeue=False)
@@ -120,6 +121,12 @@ async def receive(message):
         await asyncio.sleep(1)
         await message.nack(requeue=True)
     else:
+        log.info(
+            "payment_executed operation_id=%s command=%s status=%s",
+            command["operation_id"],
+            command["command"],
+            result["status"],
+        )
         await message.ack()  # Result and money are already durable in the opaque provider.
 
 

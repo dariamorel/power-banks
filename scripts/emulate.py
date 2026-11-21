@@ -36,6 +36,9 @@ async def run(args):
     samples = collections.defaultdict(list)
     errors = collections.Counter()
     totals = collections.Counter()
+    traffic = collections.defaultdict(collections.Counter)
+    offer_arrivals = []
+    load_started = None
     secret = os.getenv("AUTH_SECRET", "local-demo-auth-secret")
     tariff_id = "accelerated-" + str(uuid4())
     run_id = str(uuid4())
@@ -54,10 +57,15 @@ async def run(args):
                 result = await client.put(url, json=payload, headers=headers)
                 result.raise_for_status()
             # Config is cached for a minute. Enable this before starting backend for immediate effect.
-            await asyncio.sleep(61)
+            await asyncio.sleep(getattr(args, "config_wait_seconds", 61))
 
         async def call(label, method, path, **kwargs):
             begin = time.monotonic()
+            if load_started is not None:
+                offset = begin - load_started
+                traffic[int(offset)][label] += 1
+                if label == "offer":
+                    offer_arrivals.append(offset)
             try:
                 response = await client.request(method, path, **kwargs)
                 totals[f"{label}:{response.status_code}"] += 1
@@ -77,8 +85,9 @@ async def run(args):
                 "Authorization": "Bearer " + issue(user, secret),
                 "Idempotency-Key": str(uuid4()),
             }
-            # A station per concurrent rental prevents artificially running out of mock stock.
-            station = f"load-{run_id}-{i}"
+            # Reuse a pool of stations, rather than creating a new physical station per order.
+            station_index = i % 20 if isinstance(i, int) else i
+            station = f"load-{run_id}-{station_index}"
             admin = {"X-Service-Token": service_token}
             if args.accelerated:
                 response = await client.put(
@@ -202,6 +211,7 @@ async def run(args):
                 raise ValueError("--debt-scenario requires --accelerated")
             await rental("debt-probe", debt_mode=True)
         started = time.monotonic()
+        load_started = started
         tasks = []
         for i in range(math.ceil(args.rps * args.seconds)):
             await asyncio.sleep(max(0, started + i / args.rps - time.monotonic()))
@@ -210,12 +220,19 @@ async def run(args):
         failures = [str(r) for r in results if isinstance(r, BaseException)]
         violations = slo_violations(samples, limits)
         report = {
+            "run_id": run_id,
             "slo_violations": violations,
             "slo_limits_ms": limits,
             "arrival_rps": args.rps,
             "arrival_seconds": args.seconds,
             "views_per_rental": args.views,
             "elapsed_seconds": time.monotonic() - started,
+            "observed_offer_arrival_rps": (
+                len(offer_arrivals) / (max(offer_arrivals) + 1 / args.rps) if offer_arrivals else 0
+            ),
+            "requests_per_second": {
+                str(second): dict(counts) for second, counts in sorted(traffic.items())
+            },
             "totals": dict(totals),
             "errors": dict(errors),
             "rental_failures": failures,
@@ -248,6 +265,9 @@ async def run(args):
             '<meta charset="utf-8"><title>Rental load report</title>'
             "<h1>Нагрузочное тестирование</h1><p>p95, мс. Ошибок сценариев: "
             + str(len(failures))
+            + ". Нарушений p95: "
+            + str(len(violations))
+            + f". Новых аренд/с: {report['observed_offer_arrival_rps']:.2f}"
             + "</p><table><tr><th>Операция</th><th>Запросы</th><th>p95</th><th>Задержка</th></tr>"
             + rows
             + "</table>"
@@ -271,12 +291,18 @@ if __name__ == "__main__":
         help="Configure mock billing every .5s and wait for config refresh",
     )
     parser.add_argument("--rps", type=float, default=10)
+    parser.add_argument(
+        "--config-wait-seconds",
+        type=float,
+        default=61,
+        help="Use 0 only after restarting backend with accelerated config already set",
+    )
     parser.add_argument("--seconds", type=int, default=30)
     parser.add_argument("--views", type=int, default=10)
     parser.add_argument("--rental-seconds", type=float, default=1)
     parser.add_argument("--settle-timeout", type=float, default=120)
     parser.add_argument("--output", type=Path, default=Path("reports/load.json"))
     args = parser.parse_args()
-    if args.rps <= 0 or args.seconds <= 0 or args.views < 0:
+    if args.rps <= 0 or args.seconds <= 0 or args.views < 0 or args.config_wait_seconds < 0:
         parser.error("rps and seconds must be positive, views non-negative")
     raise SystemExit(asyncio.run(run(args)))

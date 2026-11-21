@@ -1,6 +1,43 @@
+import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 from adjacent import app as module
+
+
+def test_cached_state_rolls_back_and_detects_other_writer(tmp_path, monkeypatch):
+    monkeypatch.setattr(module, "STATE", tmp_path / "state.json")
+    with module.state() as data:
+        data["offline"] = False
+    with pytest.raises(ValueError), module.state() as data:
+        data["offline"] = True
+        raise ValueError("rollback")
+    with module.state() as data:
+        assert data["offline"] is False
+    replacement = module.STATE.with_suffix(".replacement")
+    replacement.write_text(module.STATE.read_text().replace('"offline":false', '"offline":true'))
+    replacement.replace(module.STATE)
+    with module.state() as data:
+        assert data["offline"] is True
+
+
+def test_returns_in_reverse_order_preserve_other_rented_powerbanks(tmp_path, monkeypatch):
+    monkeypatch.setattr(module, "STATE", tmp_path / "state.json")
+    monkeypatch.setattr(module, "ROLE", "stations")
+    monkeypatch.setattr(
+        httpx, "post", lambda *a, **kw: httpx.Response(200, json={"status": "closed"})
+    )
+    issued = [
+        module.eject(module.Eject(station_id="one", operation_id=f"order-{i}"), module.TOKEN)
+        for i in range(20)
+    ]
+    for result in reversed(issued):
+        returned = module.return_bank(
+            module.ReturnBank(station_id="one", powerbank_id=result["powerbank_id"]), module.TOKEN
+        )
+        assert returned["status"] == "closed"
+    slots = module.station("one")["slots"]
+    assert len({slot["powerbank_id"] for slot in slots if not slot["empty"]}) == 20
 
 
 def test_repeated_ejection_survives_application_restart(tmp_path, monkeypatch):

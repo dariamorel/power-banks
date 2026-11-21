@@ -1,0 +1,128 @@
+{
+  "checks": [
+    {
+      "check": "authentication",
+      "passed": true,
+      "seconds": 0.007,
+      "details": null
+    },
+    {
+      "check": "idempotent start and physical return",
+      "passed": true,
+      "seconds": 0.973,
+      "details": {
+        "concurrent_starts": 10,
+        "orders": 1,
+        "return_replayed": true
+      }
+    },
+    {
+      "check": "concurrent stock cannot issue one powerbank twice",
+      "passed": true,
+      "seconds": 7.609,
+      "details": {
+        "concurrent_users": 21,
+        "physical_stock": 20,
+        "unique_issued_powerbanks": 20,
+        "failed_without_issue": 1
+      }
+    },
+    {
+      "check": "expired offer rejected",
+      "passed": true,
+      "seconds": 4.24,
+      "details": null
+    },
+    {
+      "check": "stations outage blocks offer and start",
+      "passed": true,
+      "seconds": 0.044,
+      "details": null
+    },
+    {
+      "check": "users greedy fallback",
+      "passed": true,
+      "seconds": 0.037,
+      "details": {
+        "normal_free_minutes": 30,
+        "fallback_free_minutes": 5
+      }
+    },
+    {
+      "check": "bounded HTTP concurrency returns observable 429",
+      "passed": true,
+      "seconds": 1.819,
+      "details": {
+        "200": 100,
+        "429": 30,
+        "503": 0
+      }
+    },
+    {
+      "check": "tariffs fresh cache accepted and expired cache rejected",
+      "passed": true,
+      "seconds": 5.325,
+      "details": null
+    },
+    {
+      "check": "config persists across source outage and backend restart",
+      "passed": true,
+      "seconds": 0.964,
+      "details": {
+        "restored_offer_ttl_seconds": 4.0
+      }
+    },
+    {
+      "check": "payments outage allows rental and recovers debt",
+      "passed": true,
+      "seconds": 5.043,
+      "details": {
+        "issued_during_outage": true,
+        "debt_kopecks": 16
+      }
+    },
+    {
+      "check": "delayed payment callback recovered through GET",
+      "passed": true,
+      "seconds": 10.661,
+      "details": {
+        "result_recovered_seconds": 5.8,
+        "paid_kopecks": 125
+      }
+    },
+    {
+      "check": "RabbitMQ restart preserves commands and rental continues",
+      "passed": true,
+      "seconds": 10.727,
+      "details": null
+    },
+    {
+      "check": "return survives backend outage",
+      "passed": true,
+      "seconds": 2.808,
+      "details": {
+        "physical_return_replayed": true,
+        "final_cost": 53
+      }
+    },
+    {
+      "check": "PostgreSQL outage is explicit and recovers",
+      "passed": true,
+      "seconds": 0.628,
+      "details": {
+        "outage_status": 503,
+        "recovery_status": 200
+      }
+    },
+    {
+      "check": "buyout at R stops accrual",
+      "passed": true,
+      "seconds": 5.459,
+      "details": {
+        "R_kopecks": 200,
+        "definition": "paid + debt of this rental"
+      }
+    }
+  ],
+  "all_passed": true
+}
