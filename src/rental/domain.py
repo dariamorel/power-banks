@@ -5,6 +5,9 @@ from decimal import ROUND_HALF_UP, Decimal
 
 
 def accrued(order, now: datetime, limit: int) -> int:
+    if order.get("status") in ("closed", "bought_out", "failed"):
+        return order["total_amount"]
+    limit = order.get("buyout_limit", limit)
     if not order["started_at"]:
         return 0
     end = order.get("finished_at") or now

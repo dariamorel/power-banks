@@ -1,0 +1,201 @@
+import asyncio
+from datetime import timedelta
+from uuid import UUID
+
+import httpx
+import pytest
+from fastapi import HTTPException
+from test_rental import accepted, active, age, deliver
+
+from adjacent import app as stations
+from adjacent.payments import execute
+from rental.service import Problem
+from rental.sources import SourceUnavailable
+
+
+async def drain(s, j):
+    for _ in range(6):
+        await j.tick()
+        await deliver(s, j)
+
+
+def test_one_return_cannot_delete_another_undelivered_return(tmp_path, monkeypatch):
+    monkeypatch.setattr(stations, "STATE", tmp_path / "stations.json")
+    monkeypatch.setattr(stations, "ROLE", "stations")
+    for i in range(20):
+        stations.eject(stations.Eject(station_id="one", operation_id=f"o-{i}"), stations.TOKEN)
+    monkeypatch.setattr(httpx, "post", lambda *a, **kw: httpx.Response(503))
+    with pytest.raises(HTTPException):
+        stations.return_bank(
+            stations.ReturnBank(station_id="one", powerbank_id="one-pb-20"), stations.TOKEN
+        )
+    monkeypatch.setattr(
+        httpx, "post", lambda *a, **kw: httpx.Response(200, json={"status": "closed"})
+    )
+    stations.return_bank(
+        stations.ReturnBank(station_id="one", powerbank_id="one-pb-1"), stations.TOKEN
+    )
+    with stations.state() as data:
+        assert "one-pb-20" in data["returns"]
+        assert not data["returns"]["one-pb-20"].get("delivered")
+
+
+@pytest.mark.parametrize("callback_lost", [False, True])
+async def test_late_return_refunds_actual_overpayment_idempotently(system, callback_lost):
+    s, j, w = system
+    order = await active(s, j)
+    await age(s, order, 100)
+    async with s.pool.acquire() as c:
+        start = await c.fetchval("SELECT started_at FROM orders WHERE id=$1", order["id"])
+    await j.tick()
+    if callback_lost:
+        command = j.messages.pop()
+        result = execute(command)
+    else:
+        await deliver(s, j)
+    physical = start + timedelta(seconds=10)
+    await s.returned("station", order["powerbank_id"], physical)
+    if callback_lost:
+        await s.payment_result(result)
+    await drain(s, j)
+    final = await s.info("alice", order["id"])
+    assert final["accrued_amount"] == 10
+    assert final["paid_amount"] == 10
+    assert final["payment_status"] == "settled"
+    await s.returned("station", order["powerbank_id"], physical)
+    await drain(s, j)
+    with stations.state() as data:
+        assert data["balances"]["alice"] == 1000000 - 10
+        compensations = [
+            entry for entry in data["operations"].values() if "refund_payment" in entry["request"]
+        ]
+        assert len(compensations) == 1
+
+
+async def test_late_return_cancels_only_definitively_failed_excess(system):
+    s, j, w = system
+    order = await active(s, j)
+    with stations.state() as data:
+        data["balances"]["alice"] = 0
+    await age(s, order, 100)
+    async with s.pool.acquire() as c:
+        start = await c.fetchval("SELECT started_at FROM orders WHERE id=$1", order["id"])
+    await j.tick()
+    await deliver(s, j)
+    await s.returned("station", order["powerbank_id"], start + timedelta(seconds=10))
+    with stations.state() as data:
+        data["balances"]["alice"] = 1000
+    await drain(s, j)
+    final = await s.info("alice", order["id"])
+    assert final["paid_amount"] == 10
+    assert final["payment_status"] == "settled"
+    async with s.pool.acquire() as c:
+        assert (
+            await c.fetchval(
+                "SELECT count(*) FROM charges WHERE order_id=$1 AND status='cancelled'", order["id"]
+            )
+            == 1
+        )
+
+
+async def test_return_before_buyout_reverses_late_buyout_and_refunds(system):
+    s, j, w = system
+    w.config["max_debt_R"] = 5
+    order = await active(s, j)
+    await age(s, order, 10)
+    async with s.pool.acquire() as c:
+        await c.execute(
+            "UPDATE orders SET buyout_at=started_at+interval '5 seconds' WHERE id=$1", order["id"]
+        )
+        start = await c.fetchval("SELECT started_at FROM orders WHERE id=$1", order["id"])
+    await drain(s, j)
+    assert (await s.info("alice", order["id"]))["status"] == "bought_out"
+    await s.returned("station", order["powerbank_id"], start + timedelta(seconds=2))
+    await drain(s, j)
+    final = await s.info("alice", order["id"])
+    assert final["status"] == "closed"
+    assert final["bought_out"] is False
+    assert final["paid_amount"] == final["total_amount"] == 2
+    assert final["payment_status"] == "settled"
+
+
+async def test_R_changes_cannot_reprice_active_or_closed_rental(system):
+    s, j, w = system
+    w.config["max_debt_R"] = 5
+    order = await active(s, j)
+    w.config["max_debt_R"] = 100
+    s.sources._config_at = float("-inf")
+    await age(s, order, 10)
+    await drain(s, j)
+    before = await s.info("alice", order["id"])
+    w.config["max_debt_R"] = 1
+    s.sources._config_at = float("-inf")
+    after = await s.info("alice", order["id"])
+    assert before["status"] == "bought_out"
+    assert before["paid_amount"] == after["paid_amount"] == after["accrued_amount"] == 5
+    assert await s.debt("alice") == 0
+
+
+async def test_start_rechecks_debt_even_for_precreated_offer(system):
+    s, j, w = system
+    w.config["max_debt_R"] = 5
+    first = await s.create_offer("alice", "station", "first")
+    second = await s.create_offer("alice", "station", "second")
+    order = await s.start("alice", UUID(first["id"]))
+    await j.tick()
+    await deliver(s, j)
+    await j.tick()
+    with stations.state() as data:
+        data["balances"]["alice"] = 0
+    await age(s, order, 10)
+    await drain(s, j)
+    with pytest.raises(Problem) as error:
+        await s.start("alice", UUID(second["id"]))
+    assert error.value.code == "DEBT_LIMIT_REACHED"
+
+
+async def test_payment_timeouts_cannot_block_issuance_loop(system, monkeypatch):
+    s, j, w = system
+    w.config["reserve_wait"] = 0.001
+    for user in ("alice", "bob", "carol", "dave"):
+        await accepted(s, user)
+    await j.dispatch_tick()
+    async with s.pool.acquire() as c:
+        await c.execute("UPDATE charges SET published_at=now()-interval '1 minute'")
+    original = s.sources.request
+    waiting = asyncio.Event()
+
+    async def delayed(service, *args, **kwargs):
+        if service == "payments":
+            waiting.set()
+            await asyncio.sleep(0.5)
+            raise SourceUnavailable("payments")
+        return await original(service, *args, **kwargs)
+
+    monkeypatch.setattr(s.sources, "request", delayed)
+    reconcile = asyncio.create_task(j.reconcile_tick())
+    await waiting.wait()
+    try:
+        await asyncio.wait_for(j.issue_tick(), timeout=0.3)
+        assert not reconcile.done()
+        async with s.pool.acquire() as c:
+            assert await c.fetchval("SELECT count(*) FROM orders WHERE status='active'") == 4
+    finally:
+        await reconcile
+
+
+async def test_compensation_retry_after_provider_outage(system):
+    s, j, w = system
+    order = await active(s, j)
+    await age(s, order, 100)
+    async with s.pool.acquire() as c:
+        start = await c.fetchval("SELECT started_at FROM orders WHERE id=$1", order["id"])
+    await j.tick()
+    await deliver(s, j)
+    await s.returned("station", order["powerbank_id"], start + timedelta(seconds=10))
+    j.offline = True
+    await j.tick()
+    assert (await s.info("alice", order["id"]))["payment_status"] == "pending"
+    j.offline = False
+    await drain(s, j)
+    assert (await s.info("alice", order["id"]))["paid_amount"] == 10

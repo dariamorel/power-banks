@@ -32,7 +32,12 @@ def execute(command):
         or command["amount"] < 0
     ):
         raise ValueError("invalid payment command")
-    if command["command"] not in ("reserve_deposit", "charge_payment", "release_deposit"):
+    if command["command"] not in (
+        "reserve_deposit",
+        "charge_payment",
+        "release_deposit",
+        "refund_payment",
+    ):
         raise ValueError("unknown payment command")
     canonical = json.dumps(command, sort_keys=True)
     with state() as data:
@@ -71,6 +76,24 @@ def execute(command):
                 if hold:
                     hold["amount"] -= from_hold
                 balances[user] -= amount - from_hold
+        elif command["command"] == "refund_payment":
+            net = 0
+            for entry in data["operations"].values():
+                original = json.loads(entry["request"])
+                if original["order_id"] == order and entry["result"]["status"] == "succeeded":
+                    if original["user_id"] != user:
+                        raise ValueError("order owner conflict")
+                    net += original["amount"] * (
+                        1
+                        if original["command"] == "charge_payment"
+                        else -1
+                        if original["command"] == "refund_payment"
+                        else 0
+                    )
+            if amount > net:
+                result.update(status="failed", reason="REFUND_EXCEEDS_PAYMENT")
+            else:
+                balances[user] += amount
         else:
             if hold and hold["user_id"] != user:
                 raise ValueError("hold owner conflict")
@@ -203,3 +226,15 @@ def faults(body: Faults, x_service_token: str = Header(default="")):
     with state() as data:
         data.update(body.model_dump())
     return body
+
+
+@app.get("/internal/orders/{order_id}/operations")
+def order_operations(order_id: str, x_service_token: str = Header(default="")):
+    """Protected emulator inspection, not part of the public payment contract."""
+    authorize(x_service_token)
+    with state() as data:
+        return [
+            json.loads(entry["request"]) | entry["result"]
+            for entry in data["operations"].values()
+            if json.loads(entry["request"])["order_id"] == order_id
+        ]
