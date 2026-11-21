@@ -5,14 +5,18 @@
 
 ## Запуск
 
-Нужны Docker с Compose и Python 3.12+ с uv для тестов/эмулятора.
+Нужны uv и работающий Docker с Compose. Команда сама установит Python-зависимости,
+создаст `.env` из `.env.example`, если файла ещё нет, и поднимет весь стенд:
 
 ```sh
-cp .env.example .env
-export COMPOSE_PROJECT_NAME=powerbank-hw
-uv sync --frozen --python 3.12
-docker compose up --build -d
-curl http://localhost:8000/health
+uv run --python 3.12 --no-dev python scripts/stack.py up
+```
+
+Проверить состояние и посмотреть логи:
+
+```sh
+uv run --no-dev python scripts/stack.py ps
+uv run --no-dev python scripts/stack.py logs
 ```
 
 Swagger: http://localhost:8000/docs, метрики: http://localhost:8000/metrics.
@@ -22,37 +26,27 @@ RabbitMQ Management: http://localhost:15672 (локальные rental/rental).
 процессами. PostgreSQL доступен только backend. Payments — учебная заглушка без
 доступа к PostgreSQL, с собственным файловым журналом для восстановления результатов.
 В Compose используются постоянные volumes. Остановка без удаления данных:
-`docker compose down`. Команда `docker compose down -v` удаляет учебные данные.
+`uv run --no-dev python scripts/stack.py down`. Флаг `-v` удаляет учебные данные.
 
 ## Пример аренды
 
 Деньги — целые копейки, время — UTC. Для локальной демонстрации применяется
 подписанный токен пользователя, полноценная регистрация не входит в заготовку.
 
-```sh
-TOKEN=$(uv run python scripts/issue_token.py alice)
-curl -X POST http://localhost:8000/v1/offers \
-  -H "Authorization: Bearer $TOKEN" -H 'Idempotency-Key: first-offer' \
-  -H 'Content-Type: application/json' -d '{"station_id":"station-1"}'
-```
-
-Скопировать `id` оффера в `OFFER_ID`:
+Пройти полный сценарий одной аренды — от оффера до возврата и расчёта:
 
 ```sh
-curl -X POST "http://localhost:8000/v1/offers/$OFFER_ID/orders" \
-  -H "Authorization: Bearer $TOKEN"
-curl http://localhost:8000/v1/orders/current -H "Authorization: Bearer $TOKEN"
+uv run --no-dev --env-file .env python scripts/emulate.py --rps 1 --seconds 1 --views 2 --output reports/example.json
 ```
 
-Начало возвращает созданный заказ в `starting`. Выдача и платежи асинхронны.
-Узнать `powerbank_id` можно после перехода заказа в `active`.
-Имитация физического возврата (подставить `POWERBANK_ID`):
+Для ручных запросов в Swagger выпустить токен:
 
 ```sh
-curl -X POST http://localhost:8101/internal/return-powerbank \
-  -H 'X-Service-Token: local-development-only' -H 'Content-Type: application/json' \
-  -d "{\"station_id\":\"station-1\",\"powerbank_id\":\"$POWERBANK_ID\"}"
+uv run --no-dev --env-file .env python scripts/issue_token.py alice
 ```
+
+В запросах передавать заголовок `Authorization: Bearer <токен>`.
+Начало возвращает заказ в `starting`, после выдачи он становится `active`.
 
 Stations отправит backend время физического возврата. Заказ закроется немедленно,
 финальный платёж и освобождение залога выполнятся отдельно.
@@ -85,8 +79,8 @@ Stations отправит backend время физического возвра
 ```sh
 uv run pytest -q
 uv run ruff check src tests scripts
-uv run python scripts/verify_stack.py
-uv run python scripts/emulate.py --rps 10 --seconds 30 --views 10
+uv run --no-dev --env-file .env python scripts/verify_stack.py
+uv run --no-dev --env-file .env python scripts/emulate.py --rps 10 --seconds 30 --views 10
 ```
 
 Проверка `verify_stack.py` временно останавливает сервисы тестового проекта и меняет
@@ -95,7 +89,7 @@ uv run python scripts/emulate.py --rps 10 --seconds 30 --views 10
 Для ускоренного теста регулярных списаний на **отдельном чистом тестовом стенде**:
 
 ```sh
-uv run python scripts/emulate.py --rps 10 --seconds 10 --views 10 \
+uv run --no-dev --env-file .env python scripts/emulate.py --rps 10 --seconds 10 --views 10 \
   --accelerated --rental-seconds 3 --debt-scenario
 ```
 
@@ -111,21 +105,15 @@ CI запускает unit/integration-тесты на PostgreSQL, затем п
 
 ## Проверка отказов
 
-Все тестовые административные ручки защищены `X-Service-Token` из `.env`.
+Проверить отказ payments или критичного stations:
 
 ```sh
-# Имитировать отказ платежей, затем восстановление:
-curl -X PUT http://localhost:8105/internal/faults \
-  -H 'X-Service-Token: local-development-only' -H 'Content-Type: application/json' \
-  -d '{"offline":true,"delay_ms":0}'
-# Для восстановления отправить offline=false.
-# Для users/config/tariffs/stations заменить порт на 8103/8104/8102/8101.
+uv run --no-dev --env-file .env python scripts/verify_stack.py --case payments_outage
+uv run --no-dev --env-file .env python scripts/verify_stack.py --case stations_critical
 ```
 
-Баланс учебного пользователя: `PUT http://localhost:8105/internal/balances/alice`,
-тело `{"amount":0}` (копейки). После появления долга задать положительный баланс
-и дождаться повторного списания. В журнале backend видны отложенные операции,
-в `/metrics` — HTTP-задержки и статусы ответов.
+Все тестовые административные ручки защищены `SERVICE_TOKEN` из `.env`.
+Недостаток средств, пополнение и повтор оплаты проверяет `--debt-scenario` эмулятора.
 
 ## Ограничения
 

@@ -6,7 +6,8 @@
 
 ## Подготовка
 
-Команды выполняются из корня репозитория, где лежит `pyproject.toml`.
+Команды выполняются из корня репозитория, где лежит `pyproject.toml`. Нужен uv,
+для полного стенда — работающий Docker с Compose. Зависимости устанавливает uv.
 
 ```sh
 uv sync --frozen --python 3.12
@@ -16,23 +17,15 @@ uv sync --frozen --python 3.12
 поднимают настоящий временный PostgreSQL; HTTP источников и доставка RabbitMQ
 управляются тестом. В проверках времени часы сдвигаются без ожидания 10 минут.
 
-На этом Mac уже установлен Colima; для подключения к существующему стенду:
-
-```sh
-export DOCKER_CONTEXT=colima-powerbank-hw
-```
-
 **Для `verify_stack.py` и `emulate.py` нужен полный стенд:**
 
 ```sh
-export COMPOSE_PROJECT_NAME=powerbank-hw
-cp -n .env.example .env
-docker compose up --build -d --wait
-curl -f http://localhost:8000/health
+uv run --no-dev python scripts/stack.py up
+uv run --no-dev python scripts/stack.py ps
 ```
 
-Если в `.env` менялись `SERVICE_TOKEN` или `AUTH_SECRET`, перед запуском скриптов
-экспортировать такие же значения в окружение. `verify_stack.py` временно меняет
+Запуск стенда создаёт `.env` из примера, сохраняя существующий файл. Флаг
+`--env-file .env` передаёт настройки скриптам. `verify_stack.py` временно меняет
 конфиг заглушек и может останавливать сервисы **своего тестового проекта**.
 В конце он восстанавливает конфиг и запускает остановленные сервисы.
 
@@ -50,28 +43,28 @@ curl -f http://localhost:8000/health
 | FR-05 — информация об аренде | Оба GET возвращают тариф, время выдачи, длительность, растущую стоимость, оплачено и долг. | `uv run pytest tests/test_requirements.py::test_rental_info_http_contains_tariff_time_accrued_cost_and_debt -q` |
 | FR-06 — возврат | Возврат закрывает аренду, финальный платёж равен стоимости; повтор возврата/callback не меняет результат. | `uv run pytest tests/test_rental.py::test_return_final_settlement_and_duplicate_callbacks -q` |
 | FR-07 — регулярные списания | До возврата проходят два отдельных списания; второе покрывает только новый прирост стоимости. | `uv run pytest tests/test_requirements.py::test_two_periodic_payments_charge_only_new_accrual_before_return -q` |
-| FR-08 — долг | Недостаток денег создаёт долг; отдельно проверяется долг при отказе payments. | `uv run pytest tests/test_rental.py::test_failed_charge_debt_then_new_attempt_after_top_up -q`<br>`uv run python scripts/verify_stack.py --case payments_outage` |
+| FR-08 — долг | Недостаток денег создаёт долг; отдельно проверяется долг при отказе payments. | `uv run pytest tests/test_rental.py::test_failed_charge_debt_then_new_attempt_after_top_up -q`<br>`uv run --no-dev --env-file .env python scripts/verify_stack.py --case payments_outage` |
 | FR-09 — повторы долга | После подтверждённого отказа и пополнения проходит новая попытка того же платежа. | `uv run pytest tests/test_rental.py::test_failed_charge_debt_then_new_attempt_after_top_up -q` |
 | FR-10 — выкуп при R ⚠ | Проверяется выкуп и остановка начислений при **оплачено + долг одной аренды = R**. Это расходится с формулировкой RFC «только долг», см. оговорку ниже. | `uv run pytest tests/test_rental.py::test_buyout_uses_paid_plus_debt_and_stops_accrual -q` |
 | FR-11 — фолбэк users | Без users нет подписки/статуса trusted: обычный залог, базовый бесплатный период и повышенная цена при дефиците. | `uv run pytest tests/test_sources.py::test_users_failure_uses_regular_deposit_and_no_subscription -q` |
-| FR-12 — недоступность payments | При отключённом payments ПБ выдаётся, появляется долг; после включения списания завершаются. | `uv run python scripts/verify_stack.py --case payments_outage` |
+| FR-12 — недоступность payments | При отключённом payments ПБ выдаётся, появляется долг; после включения списания завершаются. | `uv run --no-dev --env-file .env python scripts/verify_stack.py --case payments_outage` |
 | FR-13 — один ПБ в одной аренде | При одновременных запросах двух пользователей единственный ПБ выдаётся только одному. | `uv run pytest tests/test_rental.py::test_one_bank_cannot_be_issued_to_two_users -q` |
 
 ## Нефункциональные требования: NFR-01…NFR-11
 
 | Требование | Что проверяется | Тест и команда запуска |
 | --- | --- | --- |
-| NFR-01 — 10 новых заказов/с | За 30 с завершены 300 аренд, фактическая подача ≈10/с, errors и rental_failures пусты, SLO соблюдены. | `uv run python scripts/emulate.py --rps 10 --seconds 30 --views 10 --output reports/nfr-load.json` |
-| NFR-02 — 10 просмотров/заказ | В том же прогоне: completed_rentals=300, latency_ms.view.count=3000; служебные опросы считаются отдельно. | `uv run python scripts/emulate.py --rps 10 --seconds 30 --views 10 --output reports/nfr-load.json` |
+| NFR-01 — 10 новых заказов/с | За 30 с завершены 300 аренд, фактическая подача ≈10/с, errors и rental_failures пусты, SLO соблюдены. | `uv run --no-dev --env-file .env python scripts/emulate.py --rps 10 --seconds 30 --views 10 --output reports/nfr-load.json` |
+| NFR-02 — 10 просмотров/заказ | В том же прогоне: completed_rentals=300, latency_ms.view.count=3000; служебные опросы считаются отдельно. | `uv run --no-dev --env-file .env python scripts/emulate.py --rps 10 --seconds 30 --views 10 --output reports/nfr-load.json` |
 | NFR-03 — 1 КБ и бессрочное хранение ⚠ | **Частично:** заказ размером ≥1024 байт сохраняется после возврата и открытия нового пула БД. Бессрочное масштабирование этим не доказано. | `uv run pytest tests/test_requirements.py::test_order_over_1kb_is_retained_after_return_and_pool_reconnect -q` |
 | NFR-04 — идемпотентность | Повтор старта, повтор платёжной команды/callback и повтор выдачи после рестарта не создают дубликаты. | `uv run pytest tests/test_rental.py::test_ten_concurrent_acceptances_create_one_order tests/test_rental.py::test_broker_redelivery_after_lost_publication_ack_cannot_charge_twice tests/test_stations.py::test_repeated_ejection_survives_application_restart -q` |
 | NFR-05 — согласованность | Неизвестный платёж сверяется по прежнему ID; запоздалый возврат компенсирует переплату, повтор не возвращает деньги дважды. | `uv run pytest tests/test_rental.py::test_missing_callback_is_reconciled_via_get_with_same_attempt tests/test_review_regressions.py::test_late_return_refunds_actual_overpayment_idempotently -q` |
 | NFR-06 — критичность stations | Отказ stations запрещает и новый оффер, и старт заранее созданного оффера; заказ не создаётся. | `uv run pytest tests/test_rental.py::test_stations_outage_prevents_new_offer tests/test_requirements.py::test_stations_outage_blocks_start_of_existing_offer -q` |
 | NFR-07 — минутный кэш config | Запрос к config выполняется на 0, 60, 120 секунде, не раньше; при отказе остаётся последнее значение, в том числе после рестарта. | `uv run pytest tests/test_requirements.py::test_config_refreshes_at_60_seconds_and_not_earlier -q`<br>`uv run pytest tests/test_sources.py::test_config_retains_last_valid_value_after_outage tests/test_rental.py::test_config_survives_backend_restart_during_source_outage -q` |
 | NFR-08 — LRU и TTL tariffs | Вытесняется давно не использованный ключ; default TTL=600 с, на границе просрочка даёт ошибку; смена TTL через config меняет границу. | `uv run pytest tests/test_sources.py::test_lru_evicts_least_recent_key -q`<br>`uv run pytest tests/test_requirements.py::test_tariff_expires_at_600_seconds_and_ttl_changes_through_config -q` |
-| NFR-09 — эмулятор X/Y | Реальные HTTP-запросы при X=10, Y=10; при ошибке или нарушении p95 эмулятор завершается с ненулевым кодом. | `uv run python scripts/emulate.py --rps 10 --seconds 30 --views 10 --output reports/nfr-load.json`<br>`uv run pytest tests/test_emulator.py::test_emulator_exit_code_enforces_latency_targets -q` |
-| NFR-10 — тестирование надёжности | Весь набор бизнес-тестов и все 15 сценариев полного стенда, включая остановку сервисов и повторы. | `uv run pytest -q`<br>`uv run python scripts/verify_stack.py` |
-| NFR-11 — логи и метрики | HTTP-счётчики растут для 200/401, записывается latency; лог результата платежа содержит ID и статус. Отдельно проверяется учёт 429. | `uv run pytest tests/test_requirements.py::test_monitoring_counts_requests_errors_latency_and_logs_payment_results -q`<br>`uv run python scripts/verify_stack.py --case overload` |
+| NFR-09 — эмулятор X/Y | Реальные HTTP-запросы при X=10, Y=10; при ошибке или нарушении p95 эмулятор завершается с ненулевым кодом. | `uv run --no-dev --env-file .env python scripts/emulate.py --rps 10 --seconds 30 --views 10 --output reports/nfr-load.json`<br>`uv run pytest tests/test_emulator.py::test_emulator_exit_code_enforces_latency_targets -q` |
+| NFR-10 — тестирование надёжности | Весь набор бизнес-тестов и все 15 сценариев полного стенда, включая остановку сервисов и повторы. | `uv run pytest -q`<br>`uv run --no-dev --env-file .env python scripts/verify_stack.py` |
+| NFR-11 — логи и метрики | HTTP-счётчики растут для 200/401, записывается latency; лог результата платежа содержит ID и статус. Отдельно проверяется учёт 429. | `uv run pytest tests/test_requirements.py::test_monitoring_counts_requests_errors_latency_and_logs_payment_results -q`<br>`uv run --no-dev --env-file .env python scripts/verify_stack.py --case overload` |
 
 ## Расширение команды 8: каждый пункт ДЗ
 
@@ -83,7 +76,7 @@ curl -f http://localhost:8000/health
 | ДЗ-8.4 — «Если закончились средства — навесить долг» | После отказа INSUFFICIENT_FUNDS стоимость остаётся долгом. | `uv run pytest tests/test_rental.py::test_failed_charge_debt_then_new_attempt_after_top_up -q` |
 | ДЗ-8.5 — «Периодические попытки списания долга» | После пополнения новая попытка проходит успешно; ID платежа прежний, номер попытки новый. | `uv run pytest tests/test_rental.py::test_failed_charge_debt_then_new_attempt_after_top_up -q` |
 | ДЗ-8.6 — «Сумма выплат (долга) достигла R — завершить аренду, считать ПБ выкупленным» | Статус bought_out, стоимость ограничена R и больше не растёт. Здесь R — оплачено + долг этой аренды. | `uv run pytest tests/test_rental.py::test_buyout_uses_paid_plus_debt_and_stops_accrual -q` |
-| ДЗ-8.7 — расширение целиком под нагрузкой | 100 аренд + одна проверка недостатка средств/пополнения; каждая аренда оплачивается до возврата, затем закрывается. | `uv run python scripts/emulate.py --rps 10 --seconds 10 --views 10 --accelerated --rental-seconds 3 --debt-scenario --output reports/team8-load.json` |
+| ДЗ-8.7 — расширение целиком под нагрузкой | 100 аренд + одна проверка недостатка средств/пополнения; каждая аренда оплачивается до возврата, затем закрывается. | `uv run --no-dev --env-file .env python scripts/emulate.py --rps 10 --seconds 10 --views 10 --accelerated --rental-seconds 3 --debt-scenario --output reports/team8-load.json` |
 
 ## Источники: каждый пункт ДЗ
 
@@ -96,7 +89,7 @@ curl -f http://localhost:8000/health
 | tariffs — не использовать старше 10 минут | До 600 с старый тариф разрешён, на 600 с при отказе источника возникает ошибка. | `uv run pytest tests/test_requirements.py::test_tariff_expires_at_600_seconds_and_ttl_changes_through_config -q` |
 | tariffs — TTL задаётся config | Изменение config на 60 с меняет срок актуальности, жёсткой константы 600 с нет. | `uv run pytest tests/test_requirements.py::test_tariff_expires_at_600_seconds_and_ttl_changes_through_config -q` |
 | users — жадный прайсинг при отказе | Нет льгот подписки и trusted, сохраняются обычный залог и коэффициент дефицита. | `uv run pytest tests/test_sources.py::test_users_failure_uses_regular_deposit_and_no_subscription -q` |
-| payments — долг и разрешение аренды при отказе | Аренда начинается при выключенном payments, возникает долг, после включения он оплачивается. | `uv run python scripts/verify_stack.py --case payments_outage` |
+| payments — долг и разрешение аренды при отказе | Аренда начинается при выключенном payments, возникает долг, после включения он оплачивается. | `uv run --no-dev --env-file .env python scripts/verify_stack.py --case payments_outage` |
 
 ## Что считать успешным запуском
 
@@ -115,14 +108,14 @@ curl -f http://localhost:8000/health
 тестового времени, а не обычные настройки сервиса. После него вернуть конфиг:
 
 ```sh
-uv run python -c 'import os, httpx; from rental.sources import DEFAULT_CONFIG; r = httpx.put("http://localhost:8104/internal/configs", headers={"X-Service-Token": os.getenv("SERVICE_TOKEN", "local-development-only")}, json=DEFAULT_CONFIG); r.raise_for_status()'
+uv run --no-dev --env-file .env python -c 'import os, httpx; from rental.sources import DEFAULT_CONFIG; r = httpx.put("http://localhost:8104/internal/configs", headers={"X-Service-Token": os.getenv("SERVICE_TOKEN", "local-development-only")}, json=DEFAULT_CONFIG); r.raise_for_status()'
 ```
 
 Команда берёт `SERVICE_TOKEN` из окружения. Backend подхватит
 обычный конфиг при следующем минутном обновлении; для немедленного применения:
 
 ```sh
-docker compose restart backend
+uv run --no-dev python scripts/stack.py restart backend
 ```
 
 ## Оговорки по покрытию

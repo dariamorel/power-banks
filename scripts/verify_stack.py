@@ -467,7 +467,7 @@ if __name__ == "__main__":
     parser.add_argument("--base", default="http://localhost")
     parser.add_argument("--port-offset", type=int, default=0)
     parser.add_argument("--docker", default="docker")
-    parser.add_argument("--project", default="powerbank-hw")
+    parser.add_argument("--project", default=os.getenv("COMPOSE_PROJECT_NAME", "powerbank-hw"))
     parser.add_argument(
         "--case",
         action="append",
