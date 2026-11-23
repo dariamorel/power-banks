@@ -1,0 +1,38 @@
+{
+  "checks": [
+    {
+      "check": "payments outage allows rental and recovers debt",
+      "passed": true,
+      "seconds": 4.13,
+      "details": {
+        "issued_during_outage": true,
+        "debt_kopecks": 10
+      }
+    },
+    {
+      "check": "delayed payment callback recovered through GET",
+      "passed": true,
+      "seconds": 5.962,
+      "details": {
+        "result_recovered_seconds": 3.58,
+        "paid_kopecks": 122
+      }
+    },
+    {
+      "check": "RabbitMQ restart preserves commands and rental continues",
+      "passed": true,
+      "seconds": 7.354,
+      "details": null
+    },
+    {
+      "check": "buyout at R stops accrual",
+      "passed": true,
+      "seconds": 4.945,
+      "details": {
+        "R_kopecks": 200,
+        "definition": "paid + debt of this rental"
+      }
+    }
+  ],
+  "all_passed": true
+}

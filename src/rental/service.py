@@ -7,6 +7,8 @@ from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
 from rental.domain import accrued, price
+from rental.payment_control import PaymentControl
+from rental.payment_failures import failure_category
 
 log = logging.getLogger(__name__)
 
@@ -27,6 +29,7 @@ def as_json(value):
 class RentalService:
     def __init__(self, pool, sources):
         self.pool, self.sources = pool, sources
+        self.payment_control = PaymentControl(pool)
 
     async def lock_user(self, c, user):
         await c.execute("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", user)
@@ -283,12 +286,21 @@ class RentalService:
                 return None
             row = dict(row)
             paid = await self.net_paid(c, row["id"])
-            payment_status = "settled" if row["settled_at"] else "pending"
+            failure = await c.fetchval(
+                """SELECT failure_reason FROM charges WHERE order_id=$1 AND status='failed'
+                AND failure_category='permanent' AND kind!='hold'
+                ORDER BY created_at DESC LIMIT 1""",
+                row["id"],
+            )
+            payment_status = (
+                "settled" if row["settled_at"] else "requires_attention" if failure else "pending"
+            )
             amount = accrued(row, utcnow(), row["buyout_limit"])
             return row | {
                 "accrued_amount": amount,
                 "paid_amount": int(paid),
                 "payment_status": payment_status,
+                "payment_failure_reason": failure,
                 "debt": max(0, amount - int(paid)),
                 "duration_seconds": max(
                     0, ((row["finished_at"] or utcnow()) - row["started_at"]).total_seconds()
@@ -377,22 +389,35 @@ class RentalService:
             charge = await c.fetchrow("SELECT * FROM charges WHERE id=$1 FOR UPDATE", charge_id)
             if charge["attempts"] != attempt or charge["status"] != "pending":
                 return {"accepted": True}
+            failed = result["status"] == "failed"
+            reason = (result.get("reason") or "UNCLASSIFIED_FAILURE") if failed else None
+            category = failure_category(reason) if failed else None
             retry = (
                 utcnow() + timedelta(seconds=config["retry_interval"])
-                if result["status"] == "failed"
+                if category in ("insufficient_funds", "temporary")
                 else None
             )
+            if category == "permanent":
+                log.error(
+                    "payment_requires_attention operation_id=%s reason=%s",
+                    result["operation_id"],
+                    reason,
+                )
             await c.execute(
-                "UPDATE charges SET status=$2,next_retry_at=$3,hold_id=COALESCE($4,hold_id) WHERE id=$1",
+                """UPDATE charges SET status=$2,next_retry_at=$3,hold_id=COALESCE($4,hold_id),
+                failure_reason=$5,failure_category=$6 WHERE id=$1""",
                 charge_id,
                 result["status"],
                 retry,
                 result.get("hold_id"),
+                reason,
+                category,
             )
             if (
                 charge["kind"] == "hold"
                 and result["status"] == "failed"
                 and order["status"] == "starting"
+                and category != "temporary"
             ):
                 await c.execute("UPDATE orders SET status='failed' WHERE id=$1", order_id)
             # Historical prices are immutable. Active rentals use their own R snapshot.
@@ -402,6 +427,8 @@ class RentalService:
                 await c.execute("UPDATE orders SET accrued_amount=$2 WHERE id=$1", order_id, cost)
             await self.reconcile_closed(c, order)
             await self.update_debt(c, order["user_id"])
+        if category == "temporary":
+            await self.payment_control.temporary_failure(config)
         log.info(
             "payment_result order_id=%s operation_id=%s kind=%s status=%s",
             order_id,

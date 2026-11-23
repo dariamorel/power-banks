@@ -37,7 +37,9 @@ class World:
         }[r.url.port]
         if service in self.offline:
             return httpx.Response(503)
-        if r.url.path == "/configs":
+        if r.url.path == "/health":
+            result = {"status": "ok"}
+        elif r.url.path == "/configs":
             result = self.config
         elif r.url.path == "/user-profile":
             result = {"id": r.url.params["id"], "has_subscribtion": False, "trusted": False}
@@ -96,6 +98,9 @@ async def system(postgres_url, tmp_path, monkeypatch):
         await c.execute(
             "TRUNCATE offers,orders,charges,debts,idempotency_keys,stations,powerbanks,tariffs,configs CASCADE"
         )
+        await c.execute("""UPDATE payment_delivery_control SET failures=0,generation=0,
+            paused_until=NULL,probe_until=NULL,recovering_until=NULL,requests=0,
+            window_started=now()""")
     world = World()
     async with httpx.AsyncClient(transport=httpx.MockTransport(world.respond)) as client:
         service = RentalService(pool, Sources(Settings(), client))

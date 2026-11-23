@@ -9,6 +9,7 @@ import contextlib
 import json
 import logging
 import os
+import time
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from uuid import uuid4
@@ -20,6 +21,22 @@ from pydantic import BaseModel, Field
 
 from adjacent.app import TOKEN, authorize, state
 from rental.jobs import QUEUE
+
+RECOVERY_SECONDS = float(os.getenv("PAYMENTS_RECOVERY_INTERVAL_SECONDS", "60"))
+REQUESTS_PER_SECOND = float(os.getenv("PAYMENTS_REQUESTS_PER_SECOND", "50"))
+wakeup = None
+
+
+async def wait_recovery():
+    if wakeup is None:
+        await asyncio.sleep(RECOVERY_SECONDS)
+    else:
+        try:
+            await asyncio.wait_for(wakeup.wait(), timeout=RECOVERY_SECONDS)
+        except TimeoutError:
+            pass
+        wakeup.clear()
+
 
 log = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -110,24 +127,28 @@ def execute(command):
 
 
 async def receive(message):
-    try:
-        command = json.loads(message.body)
-        result = await asyncio.to_thread(execute, command)
-    except (ValueError, TypeError, KeyError):
-        log.exception("invalid_payment_command")
-        await message.reject(requeue=False)
-    except Exception:
-        log.exception("payment_execution_deferred")
-        await asyncio.sleep(1)
-        await message.nack(requeue=True)
-    else:
-        log.info(
-            "payment_executed operation_id=%s command=%s status=%s",
-            command["operation_id"],
-            command["command"],
-            result["status"],
-        )
-        await message.ack()  # Result and money are already durable in the opaque provider.
+    # Prefetch=1: retain a deferred command unacknowledged instead of a hot requeue loop.
+    while True:
+        try:
+            command = json.loads(message.body)
+            result = await asyncio.to_thread(execute, command)
+        except (ValueError, TypeError, KeyError):
+            log.exception("invalid_payment_command")
+            await message.reject(requeue=False)
+            return
+        except Exception:
+            log.warning("payment_execution_deferred")
+            await wait_recovery()
+        else:
+            log.info(
+                "payment_executed operation_id=%s command=%s status=%s",
+                command["operation_id"],
+                command["command"],
+                result["status"],
+            )
+            await asyncio.sleep(1 / REQUESTS_PER_SECOND)
+            await message.ack()
+            return
 
 
 async def callback_loop():
@@ -141,6 +162,10 @@ async def callback_loop():
                 ][:100]
                 delay = data["delay_ms"] / 1000
                 offline = data["offline"]
+                deferred = data.get("callback_next_at", 0) > time.time()
+            if offline or deferred:
+                await wait_recovery()
+                continue
             for op, result in batch:
                 if offline:
                     break
@@ -155,8 +180,12 @@ async def callback_loop():
                     response.raise_for_status()
                     with state() as data:
                         data["operations"][op]["delivered"] = True
+                    await asyncio.sleep(1 / REQUESTS_PER_SECOND)
                 except httpx.HTTPError:
                     log.warning("callback_deferred operation_id=%s", op)
+                    with state() as data:
+                        data["callback_next_at"] = time.time() + RECOVERY_SECONDS
+                    break
             await asyncio.sleep(0.25)
 
 
@@ -168,7 +197,7 @@ async def consume_loop():
             )
             async with connection:
                 channel = await connection.channel()
-                await channel.set_qos(prefetch_count=16)
+                await channel.set_qos(prefetch_count=1)
                 queue = await channel.declare_queue(QUEUE, durable=True)
                 await queue.consume(receive)
                 await asyncio.Future()
@@ -176,11 +205,13 @@ async def consume_loop():
             raise
         except Exception:
             log.exception("payment_consumer_reconnect")
-            await asyncio.sleep(1)
+            await wait_recovery()
 
 
 @asynccontextmanager
 async def lifespan(app):
+    global wakeup
+    wakeup = asyncio.Event()
     tasks = [asyncio.create_task(consume_loop()), asyncio.create_task(callback_loop())]
     yield
     for task in tasks:
@@ -195,6 +226,9 @@ app = FastAPI(title="Payments mock", lifespan=lifespan)
 
 @app.get("/health")
 def health():
+    with state() as data:
+        if data["offline"]:
+            raise HTTPException(503, "SIMULATED_OUTAGE")
     return {"status": "ok"}
 
 
@@ -228,10 +262,14 @@ class Faults(BaseModel):
 
 
 @app.put("/internal/faults")
-def faults(body: Faults, x_service_token: str = Header(default="")):
+async def faults(body: Faults, x_service_token: str = Header(default="")):
     authorize(x_service_token)
     with state() as data:
         data.update(body.model_dump())
+        if not body.offline:
+            data["callback_next_at"] = 0
+    if wakeup is not None:
+        wakeup.set()
     return body
 
 

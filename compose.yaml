@@ -38,6 +38,8 @@ services:
     environment:
       <<: *environment
       ROLE: payments
+      PAYMENTS_RECOVERY_INTERVAL_SECONDS: ${PAYMENTS_RECOVERY_INTERVAL_SECONDS:-60}
+      PAYMENTS_REQUESTS_PER_SECOND: ${PAYMENTS_REQUESTS_PER_SECOND:-50}
       STATE_FILE: /data/payments.json
       RABBIT_URL: amqp://rental:${RABBIT_PASSWORD:-rental}@rabbitmq:5672/
     ports: ['127.0.0.1:8105:8000']

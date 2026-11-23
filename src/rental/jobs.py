@@ -24,6 +24,8 @@ class Jobs:
         self.closed = False
         self.reconnect_at = 0
         self._broker_connect_lock = asyncio.Lock()
+        self.payment_control = service.payment_control
+        self._recovery_lock = asyncio.Lock()
 
     async def publish(self, payload):
         async with self._broker_connect_lock:
@@ -91,36 +93,89 @@ class Jobs:
         cfg = await self.service.sources.config()
         async with self.service.pool.acquire() as c:
             ids = await c.fetch("""SELECT o.id FROM orders o WHERE EXISTS(
-                SELECT 1 FROM charges WHERE order_id=o.id AND status='pending')
+                SELECT 1 FROM charges WHERE order_id=o.id AND status='pending' AND published_at IS NULL)
                 ORDER BY o.updated_at LIMIT 100""")
         await self._batch(ids, cfg, self.dispatch)
 
     async def reconcile_tick(self):
-        cfg = await self.service.sources.config()
-        async with self.service.pool.acquire() as c, c.transaction():
-            unknown = await c.fetch(
-                """WITH due AS (
-                SELECT id FROM charges WHERE status='pending' AND published_at<$1
-                  AND (next_check_at IS NULL OR next_check_at<=now())
-                ORDER BY published_at LIMIT 100 FOR UPDATE SKIP LOCKED)
-                UPDATE charges ch SET next_check_at=$2 FROM due WHERE ch.id=due.id RETURNING ch.*""",
-                utcnow() - timedelta(seconds=cfg["callback_timeout"]),
-                utcnow() + timedelta(seconds=cfg["callback_timeout"]),
-            )
-        semaphore = asyncio.Semaphore(4)
-
-        async def check(charge):
-            async with semaphore:
+        # One recovery path for unknown results. Never blindly republish a sent operation.
+        async with self._recovery_lock:
+            cfg = await self.service.sources.config()
+            async with self.service.pool.acquire() as c:
+                paused = await c.fetchval(
+                    "SELECT paused_until IS NOT NULL FROM payment_delivery_control WHERE id"
+                )
+            if paused:
+                permit = await self.payment_control.acquire(cfg, probe=True)
+                if permit is not None and permit.probe:
+                    try:
+                        result = await self.service.sources.request("payments", "GET", "/health")
+                        if result.get("status") != "ok":
+                            raise SourceUnavailable("payments")
+                    except SourceUnavailable:
+                        await self.payment_control.failure(permit, cfg)
+                    else:
+                        await self.payment_control.success(permit, cfg)
+                return
+            async with self.service.pool.acquire() as c:
+                unknown = await c.fetch(
+                    """SELECT * FROM charges WHERE status='pending' AND published_at<$1
+                    AND (next_check_at IS NULL OR next_check_at<=now())
+                    ORDER BY published_at LIMIT 100""",
+                    utcnow() - timedelta(seconds=cfg["retry_interval"]),
+                )
+            for charge in unknown:
+                permit = await self.payment_control.acquire(cfg)
+                if permit is None:
+                    break
+                async with self.service.pool.acquire() as c:
+                    claimed = await c.fetchval(
+                        """UPDATE charges SET next_check_at=$2 WHERE id=$1 AND status='pending'
+                        AND attempts=$3 AND (next_check_at IS NULL OR next_check_at<=now())
+                        RETURNING id""",
+                        charge["id"],
+                        utcnow() + timedelta(seconds=cfg["retry_interval"]),
+                        charge["attempts"],
+                    )
+                if not claimed:
+                    if permit.probe:
+                        await self.payment_control.failure(permit, cfg)
+                    continue
                 try:
                     result = await self.service.sources.request(
                         "payments", "GET", f"/operations/{operation_id(charge)}"
                     )
+                    if result.get("operation_id") != operation_id(charge) or result.get(
+                        "status"
+                    ) not in ("succeeded", "failed", "pending"):
+                        raise SourceUnavailable("payments")
+                except SourceUnavailable as exc:
+                    if exc.status_code == 404:
+                        await self.payment_control.success(permit, cfg)
+                        async with self.service.pool.acquire() as c:
+                            await c.execute(
+                                """UPDATE charges SET published_at=NULL,next_check_at=NULL
+                                WHERE id=$1 AND attempts=$2 AND status='pending'
+                                AND published_at=$3""",
+                                charge["id"],
+                                charge["attempts"],
+                                charge["published_at"],
+                            )
+                    else:
+                        await self.payment_control.failure(permit, cfg)
+                        log.warning(
+                            "payment_status_unavailable operation_id=%s", operation_id(charge)
+                        )
+                else:
+                    await self.payment_control.success(permit, cfg)
                     if result["status"] in ("succeeded", "failed"):
                         await self.service.payment_result(result)
-                except SourceUnavailable:
-                    pass
+                if permit.probe:
+                    break
 
-        await asyncio.gather(*(check(ch) for ch in unknown))
+    async def payments_tick(self):
+        await self.reconcile_tick()
+        await self.dispatch_tick()
 
     async def tick(self):
         # Deterministic helper for integration tests. Production loops are independent.
@@ -137,7 +192,7 @@ class Jobs:
         if order["status"] == "starting" and (
             hold["status"] == "succeeded"
             or (
-                hold["status"] == "pending"
+                (hold["status"] == "pending" or hold.get("failure_category") == "temporary")
                 and (now - order["created_at"]).total_seconds() >= cfg["reserve_wait"]
             )
         ):
@@ -241,7 +296,9 @@ class Jobs:
         await c.execute(
             """UPDATE charges SET status='pending',attempts=attempts+1,
             published_at=NULL,next_retry_at=NULL,next_check_at=NULL WHERE order_id=$1 AND status='failed'
-            AND next_retry_at<=$2 AND kind IN ('final','refund','compensation')""",
+            AND next_retry_at<=$2 AND failure_category IN ('insufficient_funds','temporary')
+            AND (kind IN ('final','refund','compensation') OR
+                 (kind='hold' AND failure_category='temporary'))""",
             order["id"],
             now,
         )
@@ -255,14 +312,14 @@ class Jobs:
             "SELECT * FROM charges WHERE order_id=$1 AND kind='hold'", order["id"]
         )
         waiting = await c.fetch(
-            "SELECT * FROM charges WHERE order_id=$1 AND status='pending' ORDER BY published_at NULLS LAST,created_at LIMIT 1",
+            "SELECT * FROM charges WHERE order_id=$1 AND status='pending' ORDER BY created_at,id LIMIT 1",
             order["id"],
         )
         for charge in waiting:
-            if (
-                charge["published_at"]
-                and (now - charge["published_at"]).total_seconds() < cfg["callback_timeout"]
-            ):
+            if charge["published_at"] is not None:
+                continue
+            permit = await self.payment_control.acquire(cfg)
+            if permit is None:
                 continue
             cmd = {
                 "hold": "reserve_deposit",
@@ -310,8 +367,7 @@ class Jobs:
             for action in (
                 self.issue_tick,
                 self.billing_tick,
-                self.dispatch_tick,
-                self.reconcile_tick,
+                self.payments_tick,
             ):
                 group.create_task(self._loop(action))
 

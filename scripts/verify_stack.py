@@ -151,7 +151,6 @@ async def run(args):
                     "tariff_ttl": 5,
                     "billing_period": 1,
                     "retry_interval": 1,
-                    "callback_timeout": 2,
                 },
             )
             await compose("restart", "backend")

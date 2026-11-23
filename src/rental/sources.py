@@ -17,7 +17,7 @@ DEFAULT_CONFIG = {
     "tariff_ttl": 600,
     "billing_period": 1800,
     "retry_interval": 60,
-    "callback_timeout": 10,
+    "payments_requests_per_second": 50,
     "reserve_wait": 2,
     "max_debt_R": 300000,
     "price_coeff_settings": {"last_banks_increase": 1.5, "low_stock_threshold": 2},
@@ -25,8 +25,9 @@ DEFAULT_CONFIG = {
 
 
 class SourceUnavailable(Exception):
-    def __init__(self, name: str):
+    def __init__(self, name: str, status_code=None):
         self.name = name
+        self.status_code = status_code
         super().__init__(f"{name.upper()}_UNAVAILABLE")
 
 
@@ -77,6 +78,8 @@ class Sources:
             if path == "/tariff":
                 result["fetched_at"] = datetime.now(timezone.utc)
             return result
+        except httpx.HTTPStatusError as exc:
+            raise SourceUnavailable(service, exc.response.status_code) from exc
         except (httpx.HTTPError, ValueError) as exc:
             raise SourceUnavailable(service) from exc
 
@@ -92,12 +95,14 @@ class Sources:
                         "tariff_ttl",
                         "billing_period",
                         "retry_interval",
-                        "callback_timeout",
+                        "payments_requests_per_second",
                         "reserve_wait",
                         "max_debt_R",
                     ):
                         if not isinstance(merged[name], (int, float)) or merged[name] <= 0:
                             raise ValueError(f"invalid config {name}")
+                    if type(merged["payments_requests_per_second"]) is not int:
+                        raise ValueError("payments_requests_per_second must be integer")
                     if type(merged["max_debt_R"]) is not int:
                         raise ValueError("max_debt_R must be integer kopecks")
                     self._config = merged
