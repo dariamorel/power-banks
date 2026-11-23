@@ -144,8 +144,8 @@ class RentalService:
                 if old["request_hash"] != request_hash:
                     raise Problem(409, "IDEMPOTENCY_CONFLICT")
                 return json.loads(old["response_body"])
-            debt = await c.fetchval("SELECT total_amount FROM debts WHERE user_id=$1", user)
-            if debt and debt >= config["max_debt_R"]:
+            debt = await self._debt(c, user)
+            if debt >= config["max_debt_for_new_order"]:
                 raise Problem(402, "DEBT_LIMIT_REACHED")
             if await c.fetchval(
                 "SELECT 1 FROM orders WHERE user_id=$1 AND status IN ('starting','active')", user
@@ -250,8 +250,8 @@ class RentalService:
                 "SELECT 1 FROM orders WHERE user_id=$1 AND status IN ('starting','active')", user
             ):
                 raise Problem(409, "ALREADY_HAS_ACTIVE_RENTAL")
-            debt = await c.fetchval("SELECT total_amount FROM debts WHERE user_id=$1", user)
-            if debt and debt >= config["max_debt_R"]:
+            debt = await self._debt(c, user)
+            if debt >= config["max_debt_for_new_order"]:
                 raise Problem(402, "DEBT_LIMIT_REACHED")
             order = await c.fetchrow(
                 """INSERT INTO orders(id,offer_id,user_id,start_station_id,
@@ -309,18 +309,109 @@ class RentalService:
                 else 0,
             }
 
+    async def _debt(self, c, user):
+        rows = await c.fetch(
+            """SELECT o.*,p.paid FROM orders o CROSS JOIN LATERAL (
+            SELECT COALESCE(sum(CASE WHEN kind='final' THEN amount
+             WHEN kind='compensation' THEN -amount ELSE 0 END),0) paid
+            FROM charges WHERE order_id=o.id AND status='succeeded') p WHERE o.user_id=$1""",
+            user,
+        )
+        return sum(
+            max(0, accrued(dict(o), utcnow(), o["buyout_limit"]) - int(o["paid"])) for o in rows
+        )
+
     async def debt(self, user):
         async with self.pool.acquire() as c:
-            rows = await c.fetch(
-                """SELECT o.*,p.paid FROM orders o CROSS JOIN LATERAL (
-                SELECT COALESCE(sum(CASE WHEN kind='final' THEN amount
-                 WHEN kind='compensation' THEN -amount ELSE 0 END),0) paid
-                FROM charges WHERE order_id=o.id AND status='succeeded') p WHERE o.user_id=$1""",
+            return await self._debt(c, user)
+
+    async def pay_debt(self, user, key):
+        if not key or len(key) > 200:
+            raise Problem(400, "IDEMPOTENCY_KEY_REQUIRED")
+        async with self.pool.acquire() as c, c.transaction():
+            # Serialize button retries without taking the user lock before order locks.
+            # Callbacks lock order -> user, so the opposite order would deadlock.
+            await c.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1,0))", "debt-payment:" + user
+            )
+            saved = await c.fetchval(
+                """SELECT response_body FROM idempotency_keys WHERE user_id=$1
+                AND endpoint='debt_payment' AND key=$2 AND expires_at>now()""",
+                user,
+                key,
+            )
+            if saved is not None:
+                return json.loads(saved)
+            orders = await c.fetch(
+                """SELECT * FROM orders WHERE user_id=$1 AND settled_at IS NULL
+                AND status IN ('active','closed','bought_out') ORDER BY id FOR UPDATE""",
                 user,
             )
-            return sum(
-                max(0, accrued(dict(o), utcnow(), o["buyout_limit"]) - int(o["paid"])) for o in rows
+            for row in orders:
+                order = dict(row)
+                if order["status"] == "active":
+                    cost = accrued(order, utcnow(), order["buyout_limit"])
+                    await c.execute(
+                        "UPDATE orders SET accrued_amount=$2 WHERE id=$1", order["id"], cost
+                    )
+                else:
+                    cost = order["total_amount"]
+                    await self.reconcile_closed(c, order)
+                paid = await self.net_paid(c, order["id"])
+                outstanding = await c.fetch(
+                    """SELECT * FROM charges WHERE order_id=$1 AND kind='final'
+                    AND status IN ('pending','failed')""",
+                    order["id"],
+                )
+                blocked = any(ch["failure_category"] == "permanent" for ch in outstanding)
+                # Account for earlier outstanding debits, including unknown outcomes.
+                remaining = max(0, cost - paid - sum(ch["amount"] for ch in outstanding))
+                if remaining and not blocked:
+                    await self.charge(c, order, "final", remaining, f"manual:{cost}:{paid}")
+                await c.execute(
+                    """UPDATE charges SET status='pending',attempts=attempts+1,
+                    published_at=NULL,next_retry_at=NULL,next_check_at=NULL
+                    WHERE order_id=$1 AND kind='final' AND status='failed'
+                    AND failure_category IN ('insufficient_funds','temporary')""",
+                    order["id"],
+                )
+            await self.update_debt(c, user)
+            rows = await c.fetch(
+                """SELECT ch.* FROM charges ch JOIN orders o ON o.id=ch.order_id
+                WHERE o.user_id=$1 AND ch.kind='final' AND ch.status IN ('pending','failed')
+                ORDER BY ch.created_at,ch.id""",
+                user,
             )
+            operations = [
+                {
+                    "operation_id": f"{row['id']}:{row['attempts']}",
+                    "order_id": str(row["order_id"]),
+                    "amount": row["amount"],
+                    "status": (
+                        "requires_attention"
+                        if row["status"] == "failed"
+                        else "awaiting_result"
+                        if row["published_at"]
+                        else "scheduled"
+                    ),
+                    "reason": row["failure_reason"] if row["status"] == "failed" else None,
+                }
+                for row in rows
+            ]
+            result = {"status": "accepted", "operations": operations}
+            await c.execute(
+                """INSERT INTO idempotency_keys
+                (user_id,endpoint,key,request_hash,response_code,response_body,expires_at)
+                VALUES($1,'debt_payment',$2,$3,202,$4::jsonb,$5)
+                ON CONFLICT(user_id,endpoint,key) DO UPDATE SET response_body=$4::jsonb,
+                expires_at=$5""",
+                user,
+                key,
+                hashlib.sha256(b"pay_all_debt").hexdigest(),
+                json.dumps(result),
+                utcnow() + timedelta(days=1),
+            )
+            return result
 
     async def returned(self, station_id, powerbank_id, returned_at):
         if returned_at > utcnow() + timedelta(seconds=5):

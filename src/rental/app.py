@@ -173,6 +173,15 @@ async def debt(user=Depends(identity), s=Depends(service)):
     return {"total_amount": await s.debt(user)}
 
 
+@app.post("/v1/me/debt/payments", status_code=202)
+async def pay_debt(
+    idempotency_key: str = Header(default=""),
+    user=Depends(identity),
+    s=Depends(service),
+):
+    return await s.pay_debt(user, idempotency_key)
+
+
 class ReturnRequest(BaseModel):
     powerbank_id: str
     returned_at: AwareDatetime

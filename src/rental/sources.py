@@ -20,6 +20,7 @@ DEFAULT_CONFIG = {
     "payments_requests_per_second": 50,
     "reserve_wait": 2,
     "max_debt_R": 300000,
+    "max_debt_for_new_order": 300000,
     "price_coeff_settings": {"last_banks_increase": 1.5, "low_stock_threshold": 2},
 }
 
@@ -98,11 +99,14 @@ class Sources:
                         "payments_requests_per_second",
                         "reserve_wait",
                         "max_debt_R",
+                        "max_debt_for_new_order",
                     ):
                         if not isinstance(merged[name], (int, float)) or merged[name] <= 0:
                             raise ValueError(f"invalid config {name}")
                     if type(merged["payments_requests_per_second"]) is not int:
                         raise ValueError("payments_requests_per_second must be integer")
+                    if type(merged["max_debt_for_new_order"]) is not int:
+                        raise ValueError("max_debt_for_new_order must be integer kopecks")
                     if type(merged["max_debt_R"]) is not int:
                         raise ValueError("max_debt_R must be integer kopecks")
                     self._config = merged

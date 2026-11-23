@@ -198,12 +198,21 @@ class Jobs:
                 and (now - order["created_at"]).total_seconds() >= cfg["reserve_wait"]
             )
         ):
-            # Stable operation ID makes retrying an unknown HTTP outcome safe.
+            # Recover an already completed issuance before applying a changed debt limit.
             try:
                 result = await self.service.sources.request(
                     "stations", "GET", f"/operations/{order['id']}"
                 )
-            except SourceUnavailable:
+            except SourceUnavailable as exc:
+                if exc.status_code != 404:
+                    raise  # Unknown issuance outcome is not a reason to cancel the rental.
+                await self.service.lock_user(c, order["user_id"])
+                if await self.service._debt(c, order["user_id"]) >= cfg["max_debt_for_new_order"]:
+                    await c.execute("UPDATE orders SET status='failed' WHERE id=$1", order["id"])
+                    order["status"] = "failed"
+                    await self.service.reconcile_closed(c, order)
+                    log.warning("rental_issue_blocked_by_debt order_id=%s", order["id"])
+                    return
                 result = await self.service.sources.request(
                     "stations",
                     "POST",

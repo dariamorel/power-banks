@@ -140,6 +140,7 @@ async def test_R_changes_cannot_reprice_active_or_closed_rental(system):
 async def test_start_rechecks_debt_even_for_precreated_offer(system):
     s, j, w = system
     w.config["max_debt_R"] = 5
+    w.config["max_debt_for_new_order"] = 5
     first = await s.create_offer("alice", "station", "first")
     second = await s.create_offer("alice", "station", "second")
     order = await s.start("alice", UUID(first["id"]))
