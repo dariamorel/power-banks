@@ -392,11 +392,18 @@ class RentalService:
             failed = result["status"] == "failed"
             reason = (result.get("reason") or "UNCLASSIFIED_FAILURE") if failed else None
             category = failure_category(reason) if failed else None
-            retry = (
-                utcnow() + timedelta(seconds=config["retry_interval"])
-                if category in ("insufficient_funds", "temporary")
-                else None
-            )
+            retry = None
+            if category in ("insufficient_funds", "temporary"):
+                retry = utcnow() + timedelta(seconds=config["retry_interval"])
+            if category == "insufficient_funds" and order["status"] == "active":
+                # Funds refusals wait for the rental's next billing slot, not network recovery.
+                now = utcnow()
+                retry = order["next_charge_at"]
+                if retry is None or retry <= now:
+                    retry = now + timedelta(seconds=config["billing_period"])
+                    await c.execute(
+                        "UPDATE orders SET next_charge_at=$2 WHERE id=$1", order_id, retry
+                    )
             if category == "permanent":
                 log.error(
                     "payment_requires_attention operation_id=%s reason=%s",

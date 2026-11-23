@@ -123,6 +123,7 @@ async def test_failed_charge_debt_then_new_attempt_after_top_up(system):
         await c.execute(
             "UPDATE charges SET next_retry_at=now()-interval '1 second' WHERE status='failed'"
         )
+        await c.execute("UPDATE orders SET next_charge_at=now()-interval '1 second'")
     await j.tick()
     retried = await deliver(s, j)
     assert retried[0]["operation_id"].endswith(":2")

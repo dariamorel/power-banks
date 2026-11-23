@@ -130,6 +130,8 @@ async def test_failure_reason_controls_retry_without_losing_debt(system, reason,
         assert charge["failure_reason"] == (reason or "UNCLASSIFIED_FAILURE")
         if retry:
             await c.execute("UPDATE charges SET next_retry_at=now()-interval '1 second'")
+            if category == "insufficient_funds":
+                await c.execute("UPDATE orders SET next_charge_at=now()-interval '1 second'")
     assert (await s.info("alice", order["id"]))["debt"] >= command["amount"]
     for _ in range(3):
         await j.tick()

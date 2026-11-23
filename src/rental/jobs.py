@@ -83,9 +83,11 @@ class Jobs:
     async def billing_tick(self):
         cfg = await self.service.sources.config()
         async with self.service.pool.acquire() as c:
-            ids = await c.fetch("""SELECT id FROM orders WHERE settled_at IS NULL AND
+            ids = await c.fetch("""SELECT id FROM orders o WHERE settled_at IS NULL AND
                 (status IN ('closed','bought_out','failed') OR
-                 (status='active' AND (next_charge_at<=now() OR buyout_at<=now() OR EXISTS(SELECT 1 FROM charges ch WHERE ch.order_id=orders.id AND ch.status='failed' AND ch.next_retry_at<=now()))))
+                 (status='active' AND (next_charge_at<=now() OR buyout_at<=now() OR EXISTS(
+                     SELECT 1 FROM charges ch WHERE ch.order_id=o.id AND ch.status='failed'
+                     AND ch.next_retry_at<=now() AND ch.failure_category!='insufficient_funds'))))
                 ORDER BY updated_at LIMIT 500""")
         await self._batch(ids, cfg, self.process)
 
@@ -297,6 +299,9 @@ class Jobs:
             """UPDATE charges SET status='pending',attempts=attempts+1,
             published_at=NULL,next_retry_at=NULL,next_check_at=NULL WHERE order_id=$1 AND status='failed'
             AND next_retry_at<=$2 AND failure_category IN ('insufficient_funds','temporary')
+            AND (failure_category!='insufficient_funds' OR EXISTS(
+                SELECT 1 FROM orders o WHERE o.id=charges.order_id
+                AND (o.status!='active' OR o.next_charge_at<=$2)))
             AND (kind IN ('final','refund','compensation') OR
                  (kind='hold' AND failure_category='temporary'))""",
             order["id"],
@@ -312,11 +317,11 @@ class Jobs:
             "SELECT * FROM charges WHERE order_id=$1 AND kind='hold'", order["id"]
         )
         waiting = await c.fetch(
-            "SELECT * FROM charges WHERE order_id=$1 AND status='pending' ORDER BY created_at,id LIMIT 1",
+            "SELECT * FROM charges WHERE order_id=$1 AND (status='pending' OR (status='failed' AND kind='final')) ORDER BY created_at,id LIMIT 1",
             order["id"],
         )
         for charge in waiting:
-            if charge["published_at"] is not None:
+            if charge["status"] != "pending" or charge["published_at"] is not None:
                 continue
             permit = await self.payment_control.acquire(cfg)
             if permit is None:
