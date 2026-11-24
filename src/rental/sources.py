@@ -3,6 +3,7 @@
 import asyncio
 import json
 import math
+from collections import OrderedDict
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from time import monotonic
@@ -11,6 +12,8 @@ import httpx
 
 from rental.cache import FreshLRU
 from rental.settings import Settings
+
+TARIFF_MISS_TTL = 2  # seconds
 
 # No billing formula or buyout interpretation is assumed here.
 DEFAULT_CONFIG = {
@@ -90,6 +93,7 @@ class Sources:
         self.settings, self.client = settings, client
         self.pool = pool
         self.tariffs = FreshLRU[dict](settings.cache_capacity)
+        self._tariff_retry_at: OrderedDict[str, float] = OrderedDict()
         self._config = deepcopy(DEFAULT_CONFIG)
         self._config_at = float("-inf")
         self._config_lock = asyncio.Lock()
@@ -191,6 +195,7 @@ class Sources:
                 value["default_deposit"],
                 value["fetched_at"],
             )
+        self._tariff_retry_at.pop(tariff_id, None)
         return value
 
     async def refresh_tariffs(self):
@@ -202,6 +207,9 @@ class Sources:
 
     async def tariff(self, tariff_id: str, ttl: float):
         async def fetch():
+            # FreshLRU holds the lock for this tariff until fetch completes.
+            if monotonic() < self._tariff_retry_at.get(tariff_id, -math.inf):
+                raise SourceUnavailable("tariffs")
             try:
                 return await self.fetch_tariff(tariff_id)
             except SourceUnavailable:
@@ -214,6 +222,10 @@ class Sources:
                         )
                         if row:
                             return dict(row)
+                    self._tariff_retry_at[tariff_id] = monotonic() + TARIFF_MISS_TTL
+                    self._tariff_retry_at.move_to_end(tariff_id)
+                    if len(self._tariff_retry_at) > self.tariffs.capacity:
+                        self._tariff_retry_at.popitem(last=False)
                 raise
 
         value = await self.tariffs.get(tariff_id, ttl, fetch)

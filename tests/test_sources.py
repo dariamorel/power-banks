@@ -1,8 +1,11 @@
 import asyncio
 
+import asyncpg
 import httpx
 import pytest
 
+from rental.app import app
+from rental.auth import issue
 from rental.cache import FreshLRU
 from rental.domain import price
 from rental.settings import Settings
@@ -38,6 +41,56 @@ async def test_concurrent_refresh_does_not_fan_out():
 
     assert await asyncio.gather(*(cache.get("t", 10, fetch) for _ in range(20))) == [100] * 20
     assert calls == 1
+
+
+async def test_100_offers_for_missing_tariff_share_one_db_lookup(system, postgres_url, monkeypatch):
+    service, _, world = system
+    world.offline.add("tariffs")
+    now = 100.0
+    monkeypatch.setattr("rental.sources.monotonic", lambda: now)
+    monkeypatch.setattr(app.state, "service", service, raising=False)
+    reads = 0
+
+    def count_tariff_reads(record):
+        nonlocal reads
+        if "from tariffs " in record.query.lower():
+            reads += 1
+
+    async def observe(connection):
+        connection.add_query_logger(count_tariff_reads)
+
+    async with (
+        asyncpg.create_pool(postgres_url, min_size=1, max_size=4, setup=observe) as pool,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://backend",
+            headers={"Authorization": "Bearer " + issue("alice", "local-demo-auth-secret")},
+        ) as client,
+    ):
+        monkeypatch.setattr(service.sources, "pool", pool)
+
+        async def offer(key):
+            return await client.post(
+                "/v1/offers", json={"station_id": "station"}, headers={"Idempotency-Key": str(key)}
+            )
+
+        responses = await asyncio.gather(*(offer(i) for i in range(100)))
+        assert all(
+            r.status_code == 503 and r.json()["error"] == "TARIFF_UNAVAILABLE" for r in responses
+        )
+        assert reads == 1
+
+        # A fresh DB copy appears while Tariffs is still offline.
+        await pool.execute(
+            """INSERT INTO tariffs(id,price_per_hour,free_period_min,default_deposit,fetched_at)
+               VALUES('t',100,0,0,now())"""
+        )
+        now += 1.999
+        assert (await offer("before-expiry")).status_code == 503
+        assert reads == 1
+        now = 102.0
+        assert (await offer("at-expiry")).status_code == 201
+        assert reads == 2
 
 
 async def test_users_failure_uses_regular_deposit_and_no_subscription():
