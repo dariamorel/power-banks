@@ -10,7 +10,7 @@ from test_rental import accepted, active, age, deliver
 from adjacent import app as stations
 from adjacent.payments import execute
 from rental import jobs
-from rental.service import Problem
+from rental.service import Problem, utcnow
 from rental.sources import SourceUnavailable
 
 
@@ -109,13 +109,13 @@ async def test_return_before_buyout_reverses_late_buyout_and_refunds(system):
     w.config["max_debt_R"] = 5
     order = await active(s, j)
     await age(s, order, 10)
-    async with s.pool.acquire() as c:
-        await c.execute(
-            "UPDATE orders SET buyout_at=started_at+interval '5 seconds' WHERE id=$1", order["id"]
-        )
-        start = await c.fetchval("SELECT started_at FROM orders WHERE id=$1", order["id"])
+    with stations.state() as data:
+        data["balances"]["alice"] = 0
+    start = await s.pool.fetchval("SELECT started_at FROM orders WHERE id=$1", order["id"])
     await drain(s, j)
     assert (await s.info("alice", order["id"]))["status"] == "bought_out"
+    with stations.state() as data:
+        data["balances"]["alice"] = 100
     await s.returned("station", order["powerbank_id"], start + timedelta(seconds=2), order["id"])
     await drain(s, j)
     final = await s.info("alice", order["id"])
@@ -129,6 +129,8 @@ async def test_R_changes_cannot_reprice_active_or_closed_rental(system):
     s, j, w = system
     w.config["max_debt_R"] = 5
     order = await active(s, j)
+    with stations.state() as data:
+        data["balances"]["alice"] = 0
     w.config["max_debt_R"] = 100
     s.sources._config_at = float("-inf")
     await age(s, order, 10)
@@ -138,13 +140,14 @@ async def test_R_changes_cannot_reprice_active_or_closed_rental(system):
     s.sources._config_at = float("-inf")
     after = await s.info("alice", order["id"])
     assert before["status"] == "bought_out"
-    assert before["paid_amount"] == after["paid_amount"] == after["accrued_amount"] == 5
+    assert before["paid_amount"] == after["paid_amount"] == 0
+    assert before["accrued_amount"] == after["waived_amount"] == 10
     assert await s.debt("alice") == 0
 
 
 async def test_start_rechecks_debt_even_for_precreated_offer(system):
     s, j, w = system
-    w.config["max_debt_R"] = 5
+    w.config["max_debt_R"] = 100
     w.config["max_debt_for_new_order"] = 5
     first = await s.create_offer("alice", "station", "first")
     second = await s.create_offer("alice", "station", "second")
@@ -156,6 +159,8 @@ async def test_start_rechecks_debt_even_for_precreated_offer(system):
         data["balances"]["alice"] = 0
     await age(s, order, 10)
     await drain(s, j)
+    info = await s.info("alice", order["id"])
+    await s.returned("station", info["powerbank_id"], utcnow(), order["id"])
     with pytest.raises(Problem) as error:
         await s.start("alice", UUID(second["id"]))
     assert error.value.code == "DEBT_LIMIT_REACHED"

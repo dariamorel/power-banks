@@ -26,7 +26,7 @@ async def refused_payment(system, billing_period):
 
 async def make_billing_due(service):
     async with service.pool.acquire() as connection:
-        await connection.execute("UPDATE orders SET next_charge_at=now()-interval '1 second'")
+        await connection.execute("UPDATE orders SET next_charge_at=now()")
         await connection.execute("UPDATE charges SET next_retry_at=now()-interval '1 second'")
 
 

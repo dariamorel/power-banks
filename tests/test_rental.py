@@ -34,7 +34,7 @@ async def active(s, j, user="alice"):
 async def age(s, order, seconds=10):
     async with s.pool.acquire() as c:
         await c.execute(
-            "UPDATE orders SET started_at=$2,next_charge_at=$2 WHERE id=$1",
+            "UPDATE orders SET started_at=$2,next_charge_at=clock_timestamp() WHERE id=$1",
             order["id"],
             utcnow() - timedelta(seconds=seconds),
         )
@@ -137,13 +137,17 @@ async def test_buyout_uses_unpaid_debt_and_stops_accrual(system):
     s, j, w = system
     w.config["max_debt_R"] = 5
     order = await active(s, j)
+    with mock.state() as data:
+        data["balances"]["alice"] = 0
     await age(s, order)
+    await j.tick()
+    assert (await s.info("alice", order["id"]))["status"] == "active"
+    await deliver(s, j)
     await j.tick()
     info = await s.info("alice", order["id"])
     assert info["status"] == "bought_out"
-    assert info["accrued_amount"] == 5
-    await deliver(s, j)
-    assert (await s.info("alice", order["id"]))["accrued_amount"] == 5
+    assert info["accrued_amount"] == info["waived_amount"] == 10
+    assert info["paid_amount"] == info["debt"] == 0
 
 
 async def test_stations_outage_prevents_new_offer(system):

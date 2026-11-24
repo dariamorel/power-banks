@@ -424,22 +424,18 @@ async def run(args):
                 user, _, value = await offer(station=station)
                 await request(8105, "PUT", f"/internal/balances/{user}", json={"amount": 0})
                 order = await activate(user, value)
-                unpaid = await until(user, order, lambda o: o["status"] == "bought_out")
-                assert unpaid["debt"] == 200 and unpaid["paid_amount"] == 0
+                sold = await until(user, order, lambda o: o["status"] == "bought_out")
+                assert sold["debt"] == sold["paid_amount"] == 0
+                assert sold["waived_amount"] == sold["accrued_amount"] >= 200
                 await request(8105, "PUT", f"/internal/balances/{user}", json={"amount": 1000})
-                await request(8000, "POST", "/v1/me/debt/payments", user=user, expected=202)
-                sold = await until(
-                    user,
-                    order,
-                    lambda o: o["status"] == "bought_out" and o["payment_status"] == "settled",
+                manual = await request(
+                    8000, "POST", "/v1/me/debt/payments", user=user, expected=202
                 )
-                assert (
-                    sold["accrued_amount"] == 200
-                    and sold["paid_amount"] == 200
-                    and sold["debt"] == 0
-                )
+                assert manual["operations"] == []
                 await asyncio.sleep(1)
-                assert (await info(user, order))["accrued_amount"] == 200
+                final = await info(user, order)
+                assert final["accrued_amount"] == sold["accrued_amount"]
+                assert final["debt"] == final["paid_amount"] == 0
                 return {"R_kopecks": 200, "definition": "unpaid debt of this rental"}
 
             await check("buyout at R stops accrual", buyout)

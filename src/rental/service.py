@@ -6,7 +6,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
-from rental.domain import accrued, debt_limit_at, price
+from rental.domain import accrued, price
 from rental.payment_control import PaymentControl
 from rental.payment_failures import failure_category
 
@@ -61,7 +61,7 @@ class RentalService:
         await self.lock_user(c, user)
         await c.execute(
             """INSERT INTO debts(user_id,total_amount) SELECT $1,
-            COALESCE(sum(GREATEST(o.accrued_amount-p.paid,0)),0)::bigint
+            COALESCE(sum(GREATEST(o.accrued_amount-o.waived_amount-p.paid,0)),0)::bigint
             FROM orders o CROSS JOIN LATERAL (
               SELECT COALESCE(sum(CASE WHEN kind='final' THEN amount
                  WHEN kind='compensation' THEN -amount ELSE 0 END),0) paid
@@ -71,55 +71,38 @@ class RentalService:
             user,
         )
 
-    async def assess_cost(self, c, order, until, paid):
-        """First threshold crossing in payment execution order, up to an actual return or now."""
-        deadline = debt_limit_at(order, 0)
-        active = dict(order, status="active", finished_at=None)
-        if deadline is None or until < deadline:
-            return accrued(active, until, paid), debt_limit_at(order, paid), False
-        payments = await c.fetch(
-            """SELECT amount, status, COALESCE(processed_at,dispatch_started_at,published_at,
-                       created_at) AS occurred_at
-               FROM charges WHERE order_id=$1 AND kind='final' AND
-                 (status='succeeded' OR (status='pending' AND dispatch_started_at IS NOT NULL))
-               ORDER BY occurred_at,id""",
+    async def charge_period_balance(self, c, order, paid):
+        amount = order["accrued_amount"] - paid
+        if amount > 0 and not await c.fetchval(
+            """SELECT 1 FROM charges WHERE order_id=$1 AND kind='final'
+               AND status IN ('pending','failed') LIMIT 1""",
+            order["id"],
+        ):
+            await self.charge(c, order, "final", amount, f"accrued:{order['accrued_amount']}")
+
+    async def finish_buyout_check(self, c, order, paid, decision_at):
+        # Only the billing job opens a decision window. Use that period's frozen amount.
+        debt = order["accrued_amount"] - paid
+        if debt < order["buyout_limit"]:
+            await c.execute("UPDATE orders SET buyout_at=NULL WHERE id=$1", order["id"])
+            return dict(order, buyout_at=None)
+        updated = await c.fetchrow(
+            """UPDATE orders SET status='bought_out',bought_out=true,total_amount=accrued_amount,
+               waived_amount=$2,buyout_at=$3,finished_at=$3,next_charge_at=NULL,next_debt_retry_at=NULL
+               WHERE id=$1 RETURNING *""",
+            order["id"],
+            debt,
+            decision_at,
+        )
+        # Already-sent commands may still execute. Keep their attempt ID for a late result.
+        await c.execute(
+            """UPDATE charges SET status=CASE WHEN status='pending' AND
+               COALESCE(dispatch_started_at,published_at) IS NOT NULL THEN 'waived_pending'
+               ELSE 'cancelled' END,next_retry_at=NULL,next_check_at=NULL
+               WHERE order_id=$1 AND kind IN ('final','hold') AND status IN ('pending','failed')""",
             order["id"],
         )
-        paid_before = 0
-        for payment in payments:
-            if payment["occurred_at"] > until or payment["occurred_at"] >= deadline:
-                break
-            if payment["status"] == "pending":
-                if deadline <= until:
-                    return accrued(active, until, paid), None, True
-                break
-            paid_before += payment["amount"]
-            deadline = debt_limit_at(order, paid_before)
-        return accrued(active, until, paid_before), deadline, False
-
-    async def record_accrual(self, c, order, now, cfg, paid):
-        """Caller holds the order lock. An unknown earlier debit may postpone buyout."""
-        amount, deadline, _ = await self.assess_cost(c, order, now, paid)
-        if deadline is not None and deadline <= now:
-            updated = await c.fetchrow(
-                """UPDATE orders SET status='bought_out',bought_out=true,
-                accrued_amount=$2,total_amount=$2,buyout_at=$3,finished_at=$3,next_charge_at=NULL,
-                next_debt_retry_at=$4 WHERE id=$1 RETURNING *""",
-                order["id"],
-                amount,
-                deadline,
-                now + timedelta(seconds=cfg["closed_debt_retry_interval"]),
-            )
-            await c.execute(
-                "UPDATE powerbanks SET status='sold' WHERE id=$1", order["powerbank_id"]
-            )
-        else:
-            updated = await c.fetchrow(
-                "UPDATE orders SET accrued_amount=$2,buyout_at=$3 WHERE id=$1 RETURNING *",
-                order["id"],
-                amount,
-                deadline,
-            )
+        await c.execute("UPDATE powerbanks SET status='sold' WHERE id=$1", order["powerbank_id"])
         return dict(updated)
 
     async def reconcile_closed(self, c, order):
@@ -129,7 +112,7 @@ class RentalService:
             "failed",
         ):
             return
-        cost = order["total_amount"]
+        cost = order["total_amount"] - order["waived_amount"]
         paid = await self.net_paid(c, order["id"])
         # A definitive failure can be cancelled; an unknown attempt must finish unchanged.
         await c.execute(
@@ -152,10 +135,10 @@ class RentalService:
         # Equality matters: a paid excess must not be reported as settled.
         unsettled = await c.fetchval(
             """SELECT 1 FROM charges WHERE order_id=$1
-            AND status IN ('pending','failed') AND NOT(kind='hold' AND status='failed')""",
+            AND status IN ('pending','failed','waived_pending') AND NOT(kind='hold' AND status='failed')""",
             order["id"],
         )
-        released = hold["status"] == "failed" or await c.fetchval(
+        released = hold["status"] in ("failed", "cancelled") or await c.fetchval(
             "SELECT 1 FROM charges WHERE order_id=$1 AND kind='refund' AND status='succeeded'",
             order["id"],
         )
@@ -336,13 +319,13 @@ class RentalService:
             "settled" if row["settled_at"] else "requires_attention" if failure else "pending"
         )
         now = utcnow()
-        amount = accrued(row, now, paid)
+        amount = accrued(row, now)
         if (
             payment_status == "pending"
             and row["status"] in ("closed", "bought_out")
             and row["debt_retry_count"] > 0
             and row["next_debt_retry_at"] is None
-            and amount > paid
+            and amount - row["waived_amount"] > paid
             and not pending_final
         ):
             payment_status = "awaiting_manual_payment"
@@ -351,7 +334,7 @@ class RentalService:
             "paid_amount": paid,
             "payment_status": payment_status,
             "payment_failure_reason": failure,
-            "debt": max(0, amount - paid),
+            "debt": max(0, amount - row["waived_amount"] - paid),
             "duration_seconds": max(
                 0, ((row["finished_at"] or now) - row["started_at"]).total_seconds()
             )
@@ -368,7 +351,7 @@ class RentalService:
             user,
         )
         return sum(
-            max(0, accrued(dict(o), utcnow(), int(o["paid"])) - int(o["paid"])) for o in rows
+            max(0, accrued(dict(o), utcnow()) - o["waived_amount"] - int(o["paid"])) for o in rows
         )
 
     async def debt(self, user):
@@ -394,7 +377,7 @@ class RentalService:
                 return json.loads(saved)
             # Lock rentals before charges, in the same order as the scheduler and callbacks.
             orders = await c.fetch(
-                """SELECT id FROM orders o WHERE user_id=$1 AND EXISTS (
+                """SELECT id FROM orders o WHERE user_id=$1 AND NOT bought_out AND EXISTS (
                     SELECT 1 FROM charges WHERE order_id=o.id AND kind='final' AND status='failed'
                     AND failure_category IN ('insufficient_funds','temporary'))
                 ORDER BY id FOR UPDATE""",
@@ -410,7 +393,7 @@ class RentalService:
                 )
             rows = await c.fetch(
                 """SELECT ch.* FROM charges ch JOIN orders o ON o.id=ch.order_id
-                WHERE o.user_id=$1 AND ch.kind='final' AND ch.status IN ('pending','failed')
+                WHERE o.user_id=$1 AND NOT o.bought_out AND ch.kind='final' AND ch.status IN ('pending','failed')
                 ORDER BY ch.created_at,ch.id""",
                 user,
             )
@@ -472,30 +455,38 @@ class RentalService:
         return {"order_id": order["id"], "status": order["status"]}
 
     async def finish_return(self, c, order, station_id, returned_at, config):
-        paid = await self.net_paid(c, order["id"])
-        amount, deadline, waiting = await self.assess_cost(c, order, returned_at, paid)
-        sold = deadline is not None and deadline <= returned_at
-        status = "bought_out" if sold else "closed"
-        finished = deadline if sold else returned_at
+        # A return that physically preceded the decision wins even when its delivery was late.
+        if order["status"] == "active" and order["buyout_at"] and order["buyout_at"] <= returned_at:
+            order = await self.finish_buyout_check(
+                c,
+                order,
+                await self.net_paid(c, order["id"]),
+                order["buyout_at"],
+            )
+            if order["bought_out"]:
+                return order
+        if order["bought_out"]:
+            await c.execute(
+                """UPDATE charges SET status='pending',published_at=COALESCE(published_at,dispatch_started_at),
+                   next_check_at=NULL WHERE order_id=$1 AND status='waived_pending'""",
+                order["id"],
+            )
+        amount = accrued(dict(order, status="active", finished_at=None), returned_at)
         updated = await c.fetchrow(
-            """UPDATE orders SET status=$2,finished_at=$3,finish_station_id=$4,
-            accrued_amount=$5,total_amount=$5,next_charge_at=NULL,bought_out=$6,
-            buyout_at=$7,next_debt_retry_at=COALESCE(next_debt_retry_at,$8),
-            return_awaits_payment=$9,settled_at=NULL,updated_at=now() WHERE id=$1 RETURNING *""",
+            """UPDATE orders SET status='closed',finished_at=$2,finish_station_id=$3,
+               accrued_amount=$4,total_amount=$4,next_charge_at=NULL,bought_out=false,buyout_at=NULL,
+               waived_amount=0,return_awaits_payment=false,settled_at=NULL,
+               next_debt_retry_at=COALESCE(next_debt_retry_at,$5),updated_at=now()
+               WHERE id=$1 RETURNING *""",
             order["id"],
-            status,
-            finished,
+            returned_at,
             station_id,
             amount,
-            status == "bought_out",
-            deadline,
             utcnow() + timedelta(seconds=config["closed_debt_retry_interval"]),
-            waiting,
         )
         await c.execute(
-            "UPDATE powerbanks SET status=$2,station_id=$3,updated_at=now() WHERE id=$1",
+            "UPDATE powerbanks SET status='in_station',station_id=$2,updated_at=now() WHERE id=$1",
             order["powerbank_id"],
-            "sold" if status == "bought_out" else "in_station",
             station_id,
         )
         return dict(updated)
@@ -514,9 +505,20 @@ class RentalService:
             # Always acquire order before charge: same order as scheduler/publisher.
             order = await c.fetchrow("SELECT * FROM orders WHERE id=$1 FOR UPDATE", order_id)
             charge = await c.fetchrow("SELECT * FROM charges WHERE id=$1 FOR UPDATE", charge_id)
-            if charge["attempts"] != attempt or charge["status"] != "pending":
+            if charge["attempts"] != attempt or charge["status"] not in (
+                "pending",
+                "waived_pending",
+            ):
                 return {"accepted": True}
             now = utcnow()
+            if order["status"] == "active" and order["buyout_at"] and now >= order["buyout_at"]:
+                # A late callback and the timeout job must produce the same decision.
+                order = await self.finish_buyout_check(
+                    c,
+                    order,
+                    await self.net_paid(c, order_id),
+                    order["buyout_at"],
+                )
             processed_at = result.get("processed_at")
             if isinstance(processed_at, str):
                 processed_at = datetime.fromisoformat(processed_at)
@@ -532,14 +534,8 @@ class RentalService:
                 retry = utcnow() + timedelta(seconds=config["retry_interval"])
             if category == "insufficient_funds" and order["status"] == "active":
                 # Funds refusals wait for the rental's next billing slot, not network recovery.
-                now = utcnow()
                 retry = order["next_charge_at"]
-                if retry is None or retry <= now:
-                    retry = now + timedelta(seconds=config["billing_period"])
-                    await c.execute(
-                        "UPDATE orders SET next_charge_at=$2 WHERE id=$1", order_id, retry
-                    )
-            if charge["kind"] == "final" and order["status"] in ("closed", "bought_out"):
+            if charge["kind"] == "final" and order["status"] == "closed":
                 used = order["debt_retry_count"]
                 if charge["post_return_retry"] and category != "temporary":
                     used += 1
@@ -556,6 +552,7 @@ class RentalService:
                 )
                 if category in ("insufficient_funds", "temporary"):
                     retry = next_debt_retry
+            waived_failure = failed and order["bought_out"] and charge["kind"] in ("final", "hold")
             if category == "permanent":
                 log.error(
                     "payment_requires_attention operation_id=%s reason=%s",
@@ -566,8 +563,8 @@ class RentalService:
                 """UPDATE charges SET status=$2,next_retry_at=$3,hold_id=COALESCE($4,hold_id),
                 failure_reason=$5,failure_category=$6,processed_at=$7,post_return_retry=false WHERE id=$1""",
                 charge_id,
-                result["status"],
-                retry,
+                "cancelled" if waived_failure else result["status"],
+                None if waived_failure else retry,
                 result.get("hold_id"),
                 reason,
                 category,
@@ -581,11 +578,15 @@ class RentalService:
                 and category != "temporary"
             ):
                 await c.execute("UPDATE orders SET status='failed' WHERE id=$1", order_id)
-            # Historical totals are immutable. Active rentals use their own debt threshold R.
             order = dict(await c.fetchrow("SELECT * FROM orders WHERE id=$1", order_id))
-            if order["status"] == "active":
+            if order["status"] == "active" and charge["kind"] == "final":
                 paid = await self.net_paid(c, order_id)
-                order = await self.record_accrual(c, order, now, config, paid)
+                if order["buyout_at"] and (
+                    failed or order["accrued_amount"] - paid < order["buyout_limit"]
+                ):
+                    order = await self.finish_buyout_check(c, order, paid, now)
+                if order["status"] == "active" and not failed:
+                    await self.charge_period_balance(c, order, paid)
             elif order["return_awaits_payment"]:
                 order = await self.finish_return(
                     c, order, order["finish_station_id"], order["finished_at"], config

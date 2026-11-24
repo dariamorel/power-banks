@@ -8,7 +8,7 @@ from time import monotonic
 
 import aio_pika
 
-from rental.domain import debt_limit_at, operation_id
+from rental.domain import accrued, operation_id
 from rental.payment_failures import failure_category
 from rental.service import utcnow
 from rental.sources import SourceUnavailable
@@ -107,22 +107,18 @@ class Jobs:
         async with self.service.pool.acquire() as c:
             ids = await c.fetch("""SELECT id FROM orders o WHERE settled_at IS NULL AND (
                 (status='active' AND (buyout_at<=now() OR
-                    (next_charge_at<=now() AND COALESCE((
-                        SELECT ch.status='failed' AND ch.failure_category!='permanent'
-                        AND ch.next_retry_at<=now() FROM charges ch WHERE ch.order_id=o.id
-                        AND ch.kind='final' AND ch.status IN ('pending','failed')
-                        ORDER BY ch.created_at,ch.id LIMIT 1), true)))) OR
+                    (buyout_at IS NULL AND next_charge_at<=now()))) OR
                 EXISTS (SELECT 1 FROM charges ch WHERE ch.order_id=o.id AND ch.status='failed'
                     AND ch.next_retry_at<=now() AND ch.failure_category='temporary'
                     AND (ch.kind!='final' OR o.status='active')) OR
-                (status IN ('closed','bought_out') AND next_debt_retry_at<=now() AND
+                (status='closed' AND next_debt_retry_at<=now() AND
                     (SELECT ch.status='failed' AND ch.failure_category IN ('insufficient_funds','temporary')
                             AND (ch.next_retry_at IS NULL OR ch.next_retry_at<=now())
                      FROM charges ch WHERE ch.order_id=o.id AND ch.kind='final'
                      AND ch.status IN ('pending','failed') ORDER BY ch.created_at,ch.id LIMIT 1)) OR
                 (status IN ('closed','bought_out','failed') AND NOT EXISTS (
                     SELECT 1 FROM charges ch WHERE ch.order_id=o.id AND
-                    (ch.status='pending' OR (ch.status='failed' AND ch.kind!='hold')))))
+                    (ch.status IN ('pending','waived_pending') OR (ch.status='failed' AND ch.kind!='hold')))))
                 ORDER BY updated_at LIMIT 500""")
         await self._batch(ids, cfg, self.process)
 
@@ -159,7 +155,8 @@ class Jobs:
                 return
             async with self.service.pool.acquire() as c:
                 unknown = await c.fetch(
-                    """SELECT * FROM charges WHERE status='pending' AND published_at<$1
+                    """SELECT * FROM charges WHERE ((status='pending' AND published_at<$1) OR
+                        (status='waived_pending' AND COALESCE(published_at,dispatch_started_at)<$1))
                     AND (next_check_at IS NULL OR next_check_at<=now())
                     ORDER BY published_at LIMIT 100""",
                     utcnow() - timedelta(seconds=cfg["retry_interval"]),
@@ -170,7 +167,7 @@ class Jobs:
                     break
                 async with self.service.pool.acquire() as c:
                     claimed = await c.fetchval(
-                        """UPDATE charges SET next_check_at=$2 WHERE id=$1 AND status='pending'
+                        """UPDATE charges SET next_check_at=$2 WHERE id=$1 AND status IN ('pending','waived_pending')
                         AND attempts=$3 AND (next_check_at IS NULL OR next_check_at<=now())
                         RETURNING id""",
                         charge["id"],
@@ -200,6 +197,14 @@ class Jobs:
                                 charge["id"],
                                 charge["attempts"],
                                 charge["published_at"],
+                            )
+                            # The broker may still deliver an old command. Accept its callback,
+                            # but never re-publish a charge that was written off.
+                            await c.execute(
+                                """UPDATE charges SET next_check_at='infinity' WHERE id=$1
+                                   AND attempts=$2 AND status='waived_pending'""",
+                                charge["id"],
+                                charge["attempts"],
                             )
                     else:
                         await self.payment_control.failure(permit, cfg)
@@ -273,15 +278,13 @@ class Jobs:
         if result["status"] == "succeeded":
             started = datetime.fromisoformat(result["issued_at"])
             order.update(started_at=started, status="active")
-            deadline = debt_limit_at(order, await self.service.net_paid(c, order["id"]))
             await c.execute(
                 """UPDATE orders SET status='active',powerbank_id=$2,started_at=$3,
-                next_charge_at=$4,buyout_at=$5,issue_check_at=NULL WHERE id=$1""",
+                next_charge_at=$4,buyout_at=NULL,issue_check_at=NULL WHERE id=$1""",
                 order["id"],
                 result["powerbank_id"],
                 started,
                 started + timedelta(seconds=cfg["billing_period"]),
-                deadline,
             )
             await c.execute(
                 """INSERT INTO powerbanks(id,station_id,status) VALUES($1,$2,'rented')
@@ -297,31 +300,43 @@ class Jobs:
 
     async def process(self, c, order, cfg):
         now = utcnow()
+        billing_due = False
         if order["status"] == "active":
             paid = await self.service.net_paid(c, order["id"])
-            order = await self.service.record_accrual(c, order, now, cfg, paid)
+            if order["buyout_at"] and order["buyout_at"] <= now:
+                order = await self.service.finish_buyout_check(c, order, paid, order["buyout_at"])
+            billing_due = (
+                order["status"] == "active"
+                and order["buyout_at"] is None
+                and order["next_charge_at"] <= now
+            )
+            if billing_due:
+                period = timedelta(seconds=cfg["billing_period"])
+                due = order["next_charge_at"]
+                period_end = due + ((now - due) // period) * period
+                amount = accrued(order, period_end)
+                # Start waiting even if Payments or the broker is offline and nothing can be sent.
+                deadline = (
+                    now + timedelta(seconds=cfg["retry_interval"])
+                    if amount - paid >= order["buyout_limit"]
+                    else None
+                )
+                order = dict(
+                    await c.fetchrow(
+                        """UPDATE orders SET accrued_amount=$2,buyout_at=$3,next_charge_at=$4
+                       WHERE id=$1 RETURNING *""",
+                        order["id"],
+                        amount,
+                        deadline,
+                        period_end + period,
+                    )
+                )
+                await self.service.charge_period_balance(c, order, paid)
             await self.service.update_debt(c, order["user_id"])
         if order["status"] in ("closed", "bought_out", "failed"):
             await self.service.reconcile_closed(c, order)
-            if order["status"] != "failed":
+            if order["status"] == "closed":
                 await self.retry_closed_debt(c, order, cfg, now)
-        elif order["status"] == "active" and order["next_charge_at"] <= now:
-            unpaid = await c.fetchval(
-                "SELECT 1 FROM charges WHERE order_id=$1 AND kind='final' AND status IN ('pending','failed')",
-                order["id"],
-            )
-            if not unpaid:
-                paid = await self.service.net_paid(c, order["id"])
-                amount = max(0, order["accrued_amount"] - paid)
-                if amount:
-                    await self.service.charge(
-                        c, order, "final", amount, f"accrued:{order['accrued_amount']}"
-                    )
-                await c.execute(
-                    "UPDATE orders SET next_charge_at=$2 WHERE id=$1",
-                    order["id"],
-                    now + timedelta(seconds=cfg["billing_period"]),
-                )
         # Retry only definitive failures. An unknown outcome reuses its existing attempt ID.
         await c.execute(
             """UPDATE charges SET status='pending',attempts=attempts+1,
@@ -329,7 +344,7 @@ class Jobs:
             AND next_retry_at<=$2 AND failure_category IN ('insufficient_funds','temporary')
             AND (failure_category!='insufficient_funds' OR EXISTS(
                 SELECT 1 FROM orders o WHERE o.id=charges.order_id
-                AND (o.status!='active' OR o.next_charge_at<=$2)))
+                AND (o.status!='active' OR $3)))
             AND (kind IN ('final','refund','compensation') OR
                  (kind='hold' AND failure_category='temporary'))
             AND NOT(kind='final' AND EXISTS(
@@ -337,6 +352,7 @@ class Jobs:
                 AND o.status IN ('closed','bought_out')))""",
             order["id"],
             now,
+            billing_due,
         )
 
     async def retry_closed_debt(self, c, order, cfg, now):
@@ -405,7 +421,7 @@ class Jobs:
             }
             try:
                 await self.prepare_publisher()
-                if charge["kind"] == "final" and charge["dispatch_started_at"] is None:
+                if charge["kind"] in ("final", "hold") and charge["dispatch_started_at"] is None:
                     # Commit separately before AMQP: a crash after the send cannot hide an
                     # uncertain debit from the buyout decision. The order lock serializes callbacks.
                     await self.service.pool.execute(

@@ -1,238 +1,197 @@
-"""R limits unpaid debt for one rental; successful payments postpone buyout."""
+"""A billing slot, then a payment outcome or its timeout, decide the buyout."""
 
-from datetime import datetime, timedelta, timezone
-from uuid import UUID
+from datetime import timedelta
 
 import pytest
 from test_manual_debt_payment import closed_debt
-from test_rental import active, deliver
+from test_rental import accepted, active, age, deliver
 from test_review_regressions import drain
 
 from adjacent import app as provider
-from adjacent import payments
 from adjacent.payments import execute
-from rental import jobs as jobs_module
-from rental import service as service_module
-from rental.domain import accrued, debt_limit_at
+from rental.service import utcnow
 
 
-def freeze(monkeypatch):
-    now = service_module.utcnow()
-    monkeypatch.setattr(service_module, "utcnow", lambda: now)
-    monkeypatch.setattr(jobs_module, "utcnow", lambda: now)
-    monkeypatch.setattr(payments, "payment_time", lambda: now)
-    return now
+async def expire_wait(service, order):
+    await service.pool.execute(
+        "UPDATE orders SET buyout_at=clock_timestamp()-interval '1 second' WHERE id=$1",
+        order["id"],
+    )
 
 
-async def elapsed(service, order, now, seconds):
-    async with service.pool.acquire() as c, c.transaction():
-        # Shift historical events with the start, preserving their original rental age.
-        start = now - timedelta(seconds=seconds)
-        old = await c.fetchval("SELECT started_at FROM orders WHERE id=$1", order["id"])
-        await c.execute(
-            """UPDATE charges SET processed_at=processed_at+$2::interval,
-               dispatch_started_at=dispatch_started_at+$2::interval WHERE order_id=$1""",
-            order["id"],
-            start - old,
-        )
-        await c.execute(
-            "UPDATE orders SET started_at=$2,next_charge_at=$3,buyout_at=buyout_at+$4::interval WHERE id=$1",
-            order["id"],
-            now - timedelta(seconds=seconds),
-            now - timedelta(seconds=1),
-            start - old,
-        )
-
-
-@pytest.mark.parametrize("hourly,paid,limit", [(3600, 0, 5), (1, 0, 5), (10000, 250000, 300000)])
-def test_deadline_is_first_instant_rounded_debt_reaches_R(hourly, paid, limit):
-    order = {
-        "status": "active",
-        "started_at": datetime(2026, 1, 1, tzinfo=timezone.utc),
-        "finished_at": None,
-        "price_per_hour": hourly,
-        "free_period_min": 5,
-        "buyout_limit": limit,
-    }
-    deadline = debt_limit_at(order, paid)
-    assert accrued(order, deadline - timedelta(microseconds=1), paid) - paid == limit - 1
-    assert accrued(order, deadline, paid) - paid == limit
-
-
-async def test_3000_accrued_2500_paid_500_debt_does_not_buy_out(system, monkeypatch):
-    service, jobs, _ = system
+async def test_no_buyout_before_first_billing_slot(system):
+    service, jobs, world = system
+    world.config.update(max_debt_R=100, billing_period=1800)
     order = await active(service, jobs)
-    now = freeze(monkeypatch)
-    await elapsed(service, order, now, 250000)
-    await jobs.tick()
-    await deliver(service, jobs)
-    await elapsed(service, order, now, 300000)
+    await service.pool.execute(
+        """UPDATE orders SET started_at=now()-interval '29 minutes',
+           next_charge_at=now()+interval '1 minute' WHERE id=$1""",
+        order["id"],
+    )
     await jobs.tick()
     info = await service.info("alice", order["id"])
-    assert info["status"] == "active"
-    assert info["accrued_amount"] == 300000
-    assert info["paid_amount"] == 250000
-    assert info["debt"] == 50000
-    assert info["buyout_at"] > now
-    await deliver(service, jobs)
-    assert (await service.info("alice", order["id"]))["status"] == "active"
+    assert info["debt"] > 100
+    assert info["status"] == "active" and info["buyout_at"] is None
+    assert not jobs.messages
+    returned = await service.returned("station", order["powerbank_id"], utcnow(), order["id"])
+    assert returned["status"] == "closed"
 
 
-async def test_repeated_successful_payments_allow_total_cost_above_R(system, monkeypatch):
+async def test_debt_crossing_threshold_after_billing_slot_waits_for_next_slot(system):
     service, jobs, world = system
-    world.config["max_debt_R"] = 1000
+    world.config.update(max_debt_R=100, billing_period=1800)
     order = await active(service, jobs)
-    now = freeze(monkeypatch)
-    for seconds in (900, 1200, 1800, 2500):
-        await elapsed(service, order, now, seconds)
-        await jobs.tick()
-        await deliver(service, jobs)
-        info = await service.info("alice", order["id"])
-        assert info["status"] == "active"
-        assert info["paid_amount"] == info["accrued_amount"] == seconds
-        assert info["debt"] == 0
-        assert info["buyout_at"] > now
-
-
-async def test_buyout_when_only_unpaid_debt_reaches_R_then_debt_can_be_paid(system, monkeypatch):
-    service, jobs, world = system
-    world.config["max_debt_R"] = 1000
-    order = await active(service, jobs)
-    now = freeze(monkeypatch)
-    await elapsed(service, order, now, 800)
-    await jobs.tick()
-    await deliver(service, jobs)
     with provider.state() as data:
         data["balances"]["alice"] = 0
-    await elapsed(service, order, now, 1200)
+    # Scheduler wakes up 10 s late: 95 kopecks at the slot, 105 now.
+    await service.pool.execute(
+        """UPDATE orders SET started_at=now()-interval '105 seconds',
+           next_charge_at=now()-interval '10 seconds' WHERE id=$1""",
+        order["id"],
+    )
     await jobs.tick()
-    await deliver(service, jobs)
-    await elapsed(service, order, now, 1900)
+    commands = await deliver(service, jobs)
+    assert commands[0]["amount"] == 95
     await jobs.tick()
     info = await service.info("alice", order["id"])
-    assert info["status"] == "bought_out"
-    assert info["paid_amount"] == 800
-    assert info["total_amount"] == info["accrued_amount"] == 1800
-    assert info["debt"] == 1000
-    assert info["finished_at"] == info["buyout_at"] <= now
-    with provider.state() as data:
-        data["balances"]["alice"] = 2000
-    await service.pay_debt("alice", "pay-after-buyout")
-    await drain(service, jobs)
-    final = await service.info("alice", order["id"])
-    assert final["status"] == "bought_out"
-    assert final["accrued_amount"] == final["paid_amount"] == 1800
-    assert final["debt"] == 0
+    assert info["debt"] >= 105 and info["status"] == "active" and info["buyout_at"] is None
 
 
-async def test_old_orders_debt_does_not_buy_out_current_powerbank(system, monkeypatch):
+async def test_success_at_threshold_keeps_rental_active(system):
     service, jobs, world = system
-    await closed_debt(system, "alice", 200)
     world.config["max_debt_R"] = 100
-    service.sources._config_at = float("-inf")
     order = await active(service, jobs)
-    now = freeze(monkeypatch)
-    await elapsed(service, order, now, 20)
+    for seconds in (100, 250):
+        await age(service, order, seconds)
+        await jobs.tick()
+        waiting = await service.info("alice", order["id"])
+        assert waiting["status"] == "active" and waiting["buyout_at"]
+        await deliver(service, jobs)
+        info = await service.info("alice", order["id"])
+        assert info["status"] == "active" and info["buyout_at"] is None
+        assert info["paid_amount"] == seconds and info["debt"] == 0
+
+
+async def test_only_current_order_balance_is_written_off_on_refusal(system):
+    service, jobs, world = system
+    world.config["max_debt_R"] = 100
+    old = await closed_debt(system, "alice", 200)
+    order = await active(service, jobs)
+    await age(service, order, 20)
     await jobs.tick()
     await deliver(service, jobs)
-    info = await service.info("alice", order["id"])
-    assert info["status"] == "active" and info["debt"] == 20
+    assert (await service.info("alice", order["id"]))["status"] == "active"
     assert await service.debt("alice") == 220
+    # Retry the previous 20 first. Its refusal leaves the slot's 100 unpaid.
+    await age(service, order, 100)
+    await service.pool.execute(
+        "UPDATE charges SET next_retry_at=now() WHERE order_id=$1", order["id"]
+    )
+    await jobs.tick()
+    assert (await service.info("alice", order["id"]))["status"] == "active"
+    commands = await deliver(service, jobs)
+    assert commands[0]["amount"] == 20 and commands[0]["operation_id"].endswith(":2")
+    sold = await service.info("alice", order["id"])
+    assert sold["status"] == "bought_out"
+    assert sold["debt"] == sold["paid_amount"] == 0
+    assert sold["waived_amount"] == sold["total_amount"] == 100
+    assert (await service.info("alice", old["id"]))["debt"] == await service.debt("alice") == 200
+    assert (
+        await service.pool.fetchval("SELECT total_amount FROM debts WHERE user_id='alice'") == 200
+    )
 
 
-async def test_return_after_total_cost_exceeds_R_still_closes_normally(system, monkeypatch):
+async def test_payments_down_from_issuance_through_timeout(system):
     service, jobs, world = system
-    world.config["max_debt_R"] = 1000
+    world.config.update(max_debt_R=100, retry_interval=7, reserve_wait=1)
+    world.offline.add("payments")
+    order = await accepted(service)
+    await jobs.dispatch_tick()  # Reserve sent, no consumer or callback.
+    await service.pool.execute(
+        "UPDATE orders SET created_at=now()-interval '2 seconds' WHERE id=$1", order["id"]
+    )
+    await jobs.issue_tick()
+    order = await service.info("alice", order["id"])
+    assert order["status"] == "active" and order["buyout_at"] is None
+    await age(service, order, 120)
+    before = utcnow()
+    await jobs.tick()
+    waiting = await service.info("alice", order["id"])
+    assert waiting["status"] == "active" and waiting["debt"] == 120
+    assert before + timedelta(seconds=7) <= waiting["buyout_at"] <= utcnow() + timedelta(seconds=7)
+    await service.pool.execute(
+        "UPDATE charges SET published_at=now()-interval '1 minute' WHERE kind='hold'"
+    )
+    await jobs.tick()  # Status query also fails. The timeout stays fixed.
+    assert (await service.info("alice", order["id"]))["buyout_at"] == waiting["buyout_at"]
+    await expire_wait(service, order)
+    await jobs.tick()
+    sold = await service.info("alice", order["id"])
+    assert sold["status"] == "bought_out" and sold["next_charge_at"] is None
+    assert sold["debt"] == sold["paid_amount"] == await service.debt("alice") == 0
+    assert sold["waived_amount"] == sold["total_amount"] == 120
+    assert (
+        await service.pool.fetchval(
+            "SELECT status FROM powerbanks WHERE id=$1", order["powerbank_id"]
+        )
+        == "sold"
+    )
+    assert (
+        await service.pool.fetchval(
+            "SELECT status FROM charges WHERE order_id=$1 AND kind='final'", order["id"]
+        )
+        == "cancelled"
+    )
+    assert (await service.pay_debt("alice", "manual"))["operations"] == []
+    await jobs.tick()
+    assert [m["command"] for m in jobs.messages] == ["reserve_deposit"]
+
+
+@pytest.mark.parametrize("scheduler_first", [True, False])
+async def test_late_success_refunded_once_after_buyout(system, scheduler_first):
+    service, jobs, world = system
+    world.config["max_debt_R"] = 100
     order = await active(service, jobs)
-    now = freeze(monkeypatch)
-    await elapsed(service, order, now, 900)
+    with provider.state() as data:
+        data["balances"]["alice"] = 1000
+    await age(service, order, 50)
     await jobs.tick()
     await deliver(service, jobs)
-    await elapsed(service, order, now, 1500)
-    returned = await service.returned("return-station", order["powerbank_id"], now, order["id"])
-    assert returned["status"] == "closed"
-    await drain(service, jobs)
-    final = await service.info("alice", order["id"])
-    assert final["status"] == "closed" and final["bought_out"] is False
-    assert final["total_amount"] == final["paid_amount"] == 1500
-    assert final["debt"] == 0
-
-
-@pytest.mark.parametrize("scheduler_first", [False, True])
-async def test_delayed_payment_result_reduces_debt_without_reopening_buyout(
-    system, monkeypatch, scheduler_first
-):
-    service, jobs, world = system
-    world.config["max_debt_R"] = 1000
-    order = await active(service, jobs)
-    now = freeze(monkeypatch)
-    await elapsed(service, order, now, 900)
+    await age(service, order, 150)
     await jobs.tick()
-    command = jobs.messages.pop()
-    await elapsed(service, order, now, 1200)
+    result = execute(jobs.messages.pop())
+    await expire_wait(service, order)
     if scheduler_first:
         await jobs.billing_tick()
-    result = execute(command)
     await service.payment_result(result)
     await service.payment_result(result)
-    await jobs.tick()
+    await drain(service, jobs)
     info = await service.info("alice", order["id"])
-    assert info["status"] == "bought_out" and info["paid_amount"] == 900
-    assert info["accrued_amount"] == info["total_amount"] == 1000 and info["debt"] == 100
-    async with service.pool.acquire() as c:
-        assert (
-            await c.fetchval(
-                "SELECT attempts FROM charges WHERE id=$1",
-                UUID(command["operation_id"].split(":")[0]),
-            )
-            == 1
+    assert info["status"] == "bought_out" and info["debt"] == 0
+    assert info["waived_amount"] == 100 and info["paid_amount"] == 50
+    assert info["payment_status"] == "settled"
+    with provider.state() as data:
+        assert data["balances"]["alice"] == 950
+    assert (
+        await service.pool.fetchval(
+            "SELECT count(*) FROM charges WHERE order_id=$1 AND kind='compensation' AND status='succeeded'",
+            order["id"],
         )
-
-
-@pytest.mark.parametrize("early_payment", [True, False])
-@pytest.mark.parametrize("physical_return", [True, False])
-async def test_unknown_debit_resolved_by_execution_time(
-    system, monkeypatch, early_payment, physical_return
-):
-    from rental.service import Problem
-
-    service, jobs, world = system
-    world.config["max_debt_R"] = 1000
-    order = await active(service, jobs)
-    now = service_module.utcnow()
-    clock = [now]
-    for module in (jobs_module, service_module):
-        monkeypatch.setattr(module, "utcnow", lambda: clock[0])
-    monkeypatch.setattr(payments, "payment_time", lambda: clock[0])
-    await elapsed(service, order, now, 900)
-    await jobs.tick()
-    command = jobs.messages.pop()
-    assert command["amount"] == 900
-    if early_payment:
-        execute(command)
-    clock[0] += timedelta(seconds=300)
-    # Receipt is missing. Scheduler must wait for the earlier attempted debit.
-    await service.pool.execute(
-        "UPDATE orders SET buyout_at=now(),next_charge_at=now() WHERE id=$1", order["id"]
+        == 1
     )
-    await jobs.billing_tick()
-    assert (await service.info("alice", order["id"]))["status"] == "active"
-    if physical_return:
-        with pytest.raises(Problem, match="RETURN_AWAITS_PAYMENT_RESULT"):
-            await service.returned("station", order["powerbank_id"], clock[0], order["id"])
-        assert (await service.info("alice", order["id"]))["status"] == "closed"
-    result = execute(command)
-    await service.payment_result(result)
-    await service.payment_result(result)
+
+
+async def test_physical_return_while_waiting_for_payment(system):
+    service, jobs, world = system
+    world.config["max_debt_R"] = 100
+    order = await active(service, jobs)
+    await age(service, order, 100)
+    await jobs.tick()
     info = await service.info("alice", order["id"])
-    assert info["paid_amount"] == 900
-    if early_payment:
-        assert info["status"] == ("closed" if physical_return else "active")
-        assert info["debt"] == 300
-    else:
-        assert (
-            info["status"] == "bought_out" and info["total_amount"] == 1000 and info["debt"] == 100
-        )
-    if physical_return:
-        receipt = await service.returned("station", order["powerbank_id"], clock[0], order["id"])
-        assert receipt["status"] == info["status"]
+    assert info["buyout_at"] > utcnow()
+    returned = await service.returned("station", order["powerbank_id"], utcnow(), order["id"])
+    assert returned["status"] == "closed"
+    await deliver(service, jobs)
+    await drain(service, jobs)
+    final = await service.info("alice", order["id"])
+    assert final["paid_amount"] == 100 and final["waived_amount"] == final["debt"] == 0
