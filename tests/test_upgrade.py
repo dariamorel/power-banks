@@ -54,7 +54,7 @@ async def test_upgrade_preserves_existing_buyout_threshold_and_closed_total(
             rows = await c.fetch("SELECT * FROM orders ORDER BY status")
         assert all(row["buyout_limit"] == 5 for row in rows)
         assert rows[0]["buyout_at"] is None and rows[0]["next_charge_at"] > rows[0]["started_at"]
-        assert rows[1]["waived_amount"] == 5
+        assert rows[1]["waived_amount"] == 0
         assert rows[1]["accrued_amount"] == rows[1]["total_amount"] == 5
     finally:
         if pool:

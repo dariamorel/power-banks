@@ -80,27 +80,27 @@ class RentalService:
         ):
             await self.charge(c, order, "final", amount, f"accrued:{order['accrued_amount']}")
 
-    async def finish_buyout_check(self, c, order, paid, decision_at):
+    async def finish_buyout_check(self, c, order, paid, decision_at, config):
         # Only the billing job opens a decision window. Use that period's frozen amount.
         debt = order["accrued_amount"] - paid
         if debt < order["buyout_limit"]:
             await c.execute("UPDATE orders SET buyout_at=NULL WHERE id=$1", order["id"])
             return dict(order, buyout_at=None)
+        retry_at = decision_at + timedelta(seconds=config["closed_debt_retry_interval"])
         updated = await c.fetchrow(
             """UPDATE orders SET status='bought_out',bought_out=true,total_amount=accrued_amount,
-               waived_amount=$2,buyout_at=$3,finished_at=$3,next_charge_at=NULL,next_debt_retry_at=NULL
+               buyout_at=$2,finished_at=$2,next_charge_at=NULL,next_debt_retry_at=$3
                WHERE id=$1 RETURNING *""",
             order["id"],
-            debt,
             decision_at,
+            retry_at,
         )
-        # Already-sent commands may still execute. Keep their attempt ID for a late result.
+        # Failed debits switch to the closed-rental schedule. Pending attempts keep their ID.
         await c.execute(
-            """UPDATE charges SET status=CASE WHEN status='pending' AND
-               COALESCE(dispatch_started_at,published_at) IS NOT NULL THEN 'waived_pending'
-               ELSE 'cancelled' END,next_retry_at=NULL,next_check_at=NULL
-               WHERE order_id=$1 AND kind IN ('final','hold') AND status IN ('pending','failed')""",
+            """UPDATE charges SET next_retry_at=$2 WHERE order_id=$1 AND kind='final'
+               AND status='failed' AND failure_category IN ('insufficient_funds','temporary')""",
             order["id"],
+            retry_at,
         )
         await c.execute("UPDATE powerbanks SET status='sold' WHERE id=$1", order["powerbank_id"])
         return dict(updated)
@@ -377,7 +377,7 @@ class RentalService:
                 return json.loads(saved)
             # Lock rentals before charges, in the same order as the scheduler and callbacks.
             orders = await c.fetch(
-                """SELECT id FROM orders o WHERE user_id=$1 AND NOT bought_out AND EXISTS (
+                """SELECT id FROM orders o WHERE user_id=$1 AND EXISTS (
                     SELECT 1 FROM charges WHERE order_id=o.id AND kind='final' AND status='failed'
                     AND failure_category IN ('insufficient_funds','temporary'))
                 ORDER BY id FOR UPDATE""",
@@ -393,7 +393,7 @@ class RentalService:
                 )
             rows = await c.fetch(
                 """SELECT ch.* FROM charges ch JOIN orders o ON o.id=ch.order_id
-                WHERE o.user_id=$1 AND NOT o.bought_out AND ch.kind='final' AND ch.status IN ('pending','failed')
+                WHERE o.user_id=$1 AND ch.kind='final' AND ch.status IN ('pending','failed')
                 ORDER BY ch.created_at,ch.id""",
                 user,
             )
@@ -462,6 +462,7 @@ class RentalService:
                 order,
                 await self.net_paid(c, order["id"]),
                 order["buyout_at"],
+                config,
             )
             if order["bought_out"]:
                 return order
@@ -518,6 +519,7 @@ class RentalService:
                     order,
                     await self.net_paid(c, order_id),
                     order["buyout_at"],
+                    config,
                 )
             processed_at = result.get("processed_at")
             if isinstance(processed_at, str):
@@ -535,7 +537,7 @@ class RentalService:
             if category == "insufficient_funds" and order["status"] == "active":
                 # Funds refusals wait for the rental's next billing slot, not network recovery.
                 retry = order["next_charge_at"]
-            if charge["kind"] == "final" and order["status"] == "closed":
+            if charge["kind"] == "final" and order["status"] in ("closed", "bought_out"):
                 used = order["debt_retry_count"]
                 if charge["post_return_retry"] and category != "temporary":
                     used += 1
@@ -552,7 +554,7 @@ class RentalService:
                 )
                 if category in ("insufficient_funds", "temporary"):
                     retry = next_debt_retry
-            waived_failure = failed and order["bought_out"] and charge["kind"] in ("final", "hold")
+            waived_failure = failed and charge["status"] == "waived_pending"
             if category == "permanent":
                 log.error(
                     "payment_requires_attention operation_id=%s reason=%s",
@@ -584,7 +586,7 @@ class RentalService:
                 if order["buyout_at"] and (
                     failed or order["accrued_amount"] - paid < order["buyout_limit"]
                 ):
-                    order = await self.finish_buyout_check(c, order, paid, now)
+                    order = await self.finish_buyout_check(c, order, paid, now, config)
                 if order["status"] == "active" and not failed:
                     await self.charge_period_balance(c, order, paid)
             elif order["return_awaits_payment"]:

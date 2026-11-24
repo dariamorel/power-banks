@@ -156,7 +156,7 @@ async def test_outage_then_recovery_pays_every_order_without_user_head_of_line_b
             else:
                 await asyncio.sleep(0.005)
 
-    async def wait_until_settled(eligible_users):
+    async def wait_for_status(eligible_users, status):
         deadline = monotonic() + 20
         while monotonic() < deadline:
             infos = [
@@ -164,7 +164,7 @@ async def test_outage_then_recovery_pays_every_order_without_user_head_of_line_b
                 for user in eligible_users
                 for order in orders[user]
             ]
-            if all(info["payment_status"] == "settled" for info in infos):
+            if all(info["payment_status"] == status for info in infos):
                 return infos
             await asyncio.sleep(0.025)
         raise AssertionError(f"Recovery stalled: {infos}")
@@ -173,10 +173,12 @@ async def test_outage_then_recovery_pays_every_order_without_user_head_of_line_b
     consumer = asyncio.create_task(consume_common_queue())
     try:
         funded_users = [user for user in users if user != unfunded_user]
-        settled = await wait_until_settled(funded_users)
+        settled = await wait_for_status(funded_users, "settled")
         assert len(settled) == 3 * len(funded_users)
         assert lost_callback is not None  # At least one result was recovered through GET.
         if unfunded_user:
+            # Top up after the last refusal is recorded, so the button starts a fresh attempt.
+            await wait_for_status([unfunded_user], "awaiting_manual_payment")
             assert await service.debt(unfunded_user) == 7800
             async with service.pool.acquire() as connection:
                 assert not await connection.fetchval(
@@ -185,7 +187,7 @@ async def test_outage_then_recovery_pays_every_order_without_user_head_of_line_b
             with provider_state.state() as data:
                 data["balances"][unfunded_user] = initial_balance
             await service.pay_debt(unfunded_user, "repay-after-top-up")
-            settled += await wait_until_settled([unfunded_user])
+            settled += await wait_for_status([unfunded_user], "settled")
         assert len(settled) == 18
         assert all(info["status"] == "closed" and info["debt"] == 0 for info in settled)
         assert all(info["paid_amount"] == info["accrued_amount"] for info in settled)

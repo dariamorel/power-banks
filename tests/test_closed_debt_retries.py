@@ -3,7 +3,7 @@
 import pytest
 from conftest import MemoryDeliveryJobs
 from test_manual_debt_payment import closed_debt
-from test_rental import deliver
+from test_rental import active, age, deliver
 from test_review_regressions import drain
 
 from adjacent import app as provider
@@ -29,9 +29,21 @@ async def used(service, order):
         return await c.fetchval("SELECT debt_retry_count FROM orders WHERE id=$1", order["id"])
 
 
-async def test_three_hourly_retries_then_manual_payment_and_new_offer(system, postgres_url):
+@pytest.mark.parametrize("bought_out", [False, True], ids=["returned", "bought_out"])
+async def test_three_hourly_retries_then_manual_payment_and_new_offer(
+    system, postgres_url, bought_out
+):
     service, jobs, world = system
-    order = await closed_debt(system, "alice", 10)
+    if bought_out:
+        world.config["max_debt_R"] = 10
+        order = await active(service, jobs)
+        with provider.state() as data:
+            data["balances"]["alice"] = 0
+        await age(service, order, 10)
+        await drain(service, jobs)
+        assert (await service.info("alice", order["id"]))["status"] == "bought_out"
+    else:
+        order = await closed_debt(system, "alice", 10)
     world.config["max_debt_for_new_order"] = 10
     service.sources._config_at = float("-inf")
     with pytest.raises(Problem) as error:

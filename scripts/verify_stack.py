@@ -486,17 +486,18 @@ async def run(args):
                 await request(8105, "PUT", f"/internal/balances/{user}", json={"amount": 0})
                 order = await activate(user, value)
                 sold = await until(user, order, lambda o: o["status"] == "bought_out")
-                assert sold["debt"] == sold["paid_amount"] == 0
-                assert sold["waived_amount"] == sold["accrued_amount"] >= 200
-                await request(8105, "PUT", f"/internal/balances/{user}", json={"amount": 1000})
+                assert sold["paid_amount"] == 0
+                assert sold["debt"] == sold["accrued_amount"] >= 200
+                await request(
+                    8105, "PUT", f"/internal/balances/{user}", json={"amount": sold["debt"]}
+                )
                 manual = await request(
                     8000, "POST", "/v1/me/debt/payments", user=user, expected=202
                 )
-                assert manual["operations"] == []
-                await asyncio.sleep(1)
-                final = await info(user, order)
-                assert final["accrued_amount"] == sold["accrued_amount"]
-                assert final["debt"] == final["paid_amount"] == 0
+                assert any(op["order_id"] == str(order["id"]) for op in manual["operations"])
+                final = await until(user, order, lambda o: o["payment_status"] == "settled")
+                assert final["status"] == "bought_out" and final["debt"] == 0
+                assert final["paid_amount"] == final["accrued_amount"] == sold["debt"]
                 return {"R_kopecks": 200, "definition": "unpaid debt of this rental"}
 
             await check("buyout at R stops accrual", buyout)

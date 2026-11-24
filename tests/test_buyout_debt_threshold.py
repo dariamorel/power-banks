@@ -72,7 +72,7 @@ async def test_success_at_threshold_keeps_rental_active(system):
         assert info["paid_amount"] == seconds and info["debt"] == 0
 
 
-async def test_only_current_order_balance_is_written_off_on_refusal(system):
+async def test_buyout_preserves_both_orders_balances_on_refusal(system):
     service, jobs, world = system
     world.config["max_debt_R"] = 100
     old = await closed_debt(system, "alice", 200)
@@ -93,12 +93,20 @@ async def test_only_current_order_balance_is_written_off_on_refusal(system):
     assert commands[0]["amount"] == 20 and commands[0]["operation_id"].endswith(":2")
     sold = await service.info("alice", order["id"])
     assert sold["status"] == "bought_out"
-    assert sold["debt"] == sold["paid_amount"] == 0
-    assert sold["waived_amount"] == sold["total_amount"] == 100
-    assert (await service.info("alice", old["id"]))["debt"] == await service.debt("alice") == 200
+    assert sold["paid_amount"] == 0
+    assert sold["debt"] == sold["total_amount"] == 100
+    assert (await service.info("alice", old["id"]))["debt"] == 200
+    assert await service.debt("alice") == 300
     assert (
-        await service.pool.fetchval("SELECT total_amount FROM debts WHERE user_id='alice'") == 200
+        await service.pool.fetchval("SELECT total_amount FROM debts WHERE user_id='alice'") == 300
     )
+    with provider.state() as data:
+        data["balances"]["alice"] = 300
+    await service.pay_debt("alice", "pay-both")
+    await drain(service, jobs)
+    assert (await service.info("alice", order["id"]))["paid_amount"] == 100
+    assert (await service.info("alice", old["id"]))["paid_amount"] == 200
+    assert await service.debt("alice") == 0
 
 
 async def test_payments_down_from_issuance_through_timeout(system):
@@ -128,8 +136,8 @@ async def test_payments_down_from_issuance_through_timeout(system):
     await jobs.tick()
     sold = await service.info("alice", order["id"])
     assert sold["status"] == "bought_out" and sold["next_charge_at"] is None
-    assert sold["debt"] == sold["paid_amount"] == await service.debt("alice") == 0
-    assert sold["waived_amount"] == sold["total_amount"] == 120
+    assert sold["paid_amount"] == 0
+    assert sold["debt"] == sold["total_amount"] == await service.debt("alice") == 120
     assert (
         await service.pool.fetchval(
             "SELECT status FROM powerbanks WHERE id=$1", order["powerbank_id"]
@@ -140,15 +148,21 @@ async def test_payments_down_from_issuance_through_timeout(system):
         await service.pool.fetchval(
             "SELECT status FROM charges WHERE order_id=$1 AND kind='final'", order["id"]
         )
-        == "cancelled"
+        == "pending"
     )
-    assert (await service.pay_debt("alice", "manual"))["operations"] == []
+    operations = (await service.pay_debt("alice", "manual"))["operations"]
+    assert len(operations) == 1 and operations[0]["amount"] == 120
     await jobs.tick()
     assert [m["command"] for m in jobs.messages] == ["reserve_deposit"]
+    world.offline.remove("payments")
+    await drain(service, jobs)
+    final = await service.info("alice", order["id"])
+    assert final["status"] == "bought_out" and final["payment_status"] == "settled"
+    assert final["paid_amount"] == final["total_amount"] == 120 and final["debt"] == 0
 
 
 @pytest.mark.parametrize("scheduler_first", [True, False])
-async def test_late_success_refunded_once_after_buyout(system, scheduler_first):
+async def test_late_success_reduces_buyout_debt_once(system, scheduler_first):
     service, jobs, world = system
     world.config["max_debt_R"] = 100
     order = await active(service, jobs)
@@ -168,17 +182,46 @@ async def test_late_success_refunded_once_after_buyout(system, scheduler_first):
     await drain(service, jobs)
     info = await service.info("alice", order["id"])
     assert info["status"] == "bought_out" and info["debt"] == 0
-    assert info["waived_amount"] == 100 and info["paid_amount"] == 50
+    assert info["paid_amount"] == info["total_amount"] == 150
     assert info["payment_status"] == "settled"
     with provider.state() as data:
-        assert data["balances"]["alice"] == 950
+        assert data["balances"]["alice"] == 850
     assert (
         await service.pool.fetchval(
             "SELECT count(*) FROM charges WHERE order_id=$1 AND kind='compensation' AND status='succeeded'",
             order["id"],
         )
-        == 1
+        == 0
     )
+
+
+async def test_existing_writeoff_is_preserved_after_upgrade(system):
+    service, jobs, world = system
+    world.config["max_debt_R"] = 100
+    order = await active(service, jobs)
+    await age(service, order, 100)
+    await jobs.tick()
+    late_success = execute(jobs.messages.pop())
+    await expire_wait(service, order)
+    await jobs.billing_tick()
+    # Previous releases stored the waiver and marked the dispatched debit for reconciliation.
+    async with service.pool.acquire() as c, c.transaction():
+        await c.execute(
+            "UPDATE orders SET waived_amount=total_amount,next_debt_retry_at=NULL WHERE id=$1",
+            order["id"],
+        )
+        await c.execute(
+            "UPDATE charges SET status='waived_pending' WHERE order_id=$1 AND kind='final'",
+            order["id"],
+        )
+        await service.update_debt(c, "alice")
+    assert await service.debt("alice") == 0
+    assert (await service.pay_debt("alice", "pay"))["operations"] == []
+    await service.payment_result(late_success)
+    await drain(service, jobs)
+    info = await service.info("alice", order["id"])
+    assert info["payment_status"] == "settled" and info["waived_amount"] == 100
+    assert info["paid_amount"] == info["debt"] == 0
 
 
 async def test_physical_return_while_waiting_for_payment(system):

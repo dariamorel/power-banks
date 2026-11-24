@@ -141,8 +141,7 @@ async def test_R_changes_cannot_reprice_active_or_closed_rental(system):
     after = await s.info("alice", order["id"])
     assert before["status"] == "bought_out"
     assert before["paid_amount"] == after["paid_amount"] == 0
-    assert before["accrued_amount"] == after["waived_amount"] == 10
-    assert await s.debt("alice") == 0
+    assert before["accrued_amount"] == after["debt"] == await s.debt("alice") == 10
 
 
 async def test_start_rechecks_debt_even_for_precreated_offer(system):

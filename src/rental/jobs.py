@@ -111,7 +111,7 @@ class Jobs:
                 EXISTS (SELECT 1 FROM charges ch WHERE ch.order_id=o.id AND ch.status='failed'
                     AND ch.next_retry_at<=now() AND ch.failure_category='temporary'
                     AND (ch.kind!='final' OR o.status='active')) OR
-                (status='closed' AND next_debt_retry_at<=now() AND
+                (status IN ('closed','bought_out') AND next_debt_retry_at<=now() AND
                     (SELECT ch.status='failed' AND ch.failure_category IN ('insufficient_funds','temporary')
                             AND (ch.next_retry_at IS NULL OR ch.next_retry_at<=now())
                      FROM charges ch WHERE ch.order_id=o.id AND ch.kind='final'
@@ -304,7 +304,9 @@ class Jobs:
         if order["status"] == "active":
             paid = await self.service.net_paid(c, order["id"])
             if order["buyout_at"] and order["buyout_at"] <= now:
-                order = await self.service.finish_buyout_check(c, order, paid, order["buyout_at"])
+                order = await self.service.finish_buyout_check(
+                    c, order, paid, order["buyout_at"], cfg
+                )
             billing_due = (
                 order["status"] == "active"
                 and order["buyout_at"] is None
@@ -335,7 +337,7 @@ class Jobs:
             await self.service.update_debt(c, order["user_id"])
         if order["status"] in ("closed", "bought_out", "failed"):
             await self.service.reconcile_closed(c, order)
-            if order["status"] == "closed":
+            if order["status"] in ("closed", "bought_out"):
                 await self.retry_closed_debt(c, order, cfg, now)
         # Retry only definitive failures. An unknown outcome reuses its existing attempt ID.
         await c.execute(

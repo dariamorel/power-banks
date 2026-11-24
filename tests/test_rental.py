@@ -146,8 +146,8 @@ async def test_buyout_uses_unpaid_debt_and_stops_accrual(system):
     await j.tick()
     info = await s.info("alice", order["id"])
     assert info["status"] == "bought_out"
-    assert info["accrued_amount"] == info["waived_amount"] == 10
-    assert info["paid_amount"] == info["debt"] == 0
+    assert info["accrued_amount"] == info["debt"] == 10
+    assert info["paid_amount"] == 0
 
 
 async def test_stations_outage_prevents_new_offer(system):
