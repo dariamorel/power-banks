@@ -3,6 +3,7 @@ from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 import asyncpg
+import pytest
 
 from rental.database import connect
 
@@ -52,6 +53,9 @@ async def test_upgrade_preserves_existing_buyout_threshold_and_closed_total(
         pool = await connect(target)
         async with pool.acquire() as c:
             rows = await c.fetch("SELECT * FROM orders ORDER BY status")
+            assert await c.fetchval("SELECT fetched_at='-infinity' FROM tariffs WHERE id='t'")
+            with pytest.raises(asyncpg.ForeignKeyViolationError):
+                await c.execute("UPDATE offers SET tariff_id='unknown'")
         assert all(row["buyout_limit"] == 5 for row in rows)
         assert rows[0]["buyout_at"] is None and rows[0]["next_charge_at"] > rows[0]["started_at"]
         assert rows[1]["waived_amount"] == 0

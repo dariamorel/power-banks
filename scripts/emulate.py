@@ -89,13 +89,6 @@ async def run(args):
             station_index = i % 20 if isinstance(i, int) else i
             station = f"load-{run_id}-{station_index}"
             admin = {"X-Service-Token": service_token}
-            if args.accelerated:
-                response = await client.put(
-                    args.stations + f"/internal/stations/{station}/tariff",
-                    headers=admin,
-                    json={"tariff_id": tariff_id},
-                )
-                response.raise_for_status()
             if debt_mode:
                 response = await client.put(
                     args.payments + f"/internal/balances/{user}", headers=admin, json={"amount": 0}
@@ -209,6 +202,17 @@ async def run(args):
                 await asyncio.sleep(poll_delay)
                 poll_delay = min(1.0, poll_delay * 2)
             totals["completed_rentals"] += 1
+
+        station_indices = list(range(min(20, math.ceil(args.rps * args.seconds))))
+        if args.debt_scenario:
+            station_indices.append("debt-probe")
+        for index in station_indices:
+            response = await client.put(
+                args.stations + f"/internal/stations/load-{run_id}-{index}/tariff",
+                headers={"X-Service-Token": service_token},
+                json={"tariff_id": tariff_id if args.accelerated else "tariff18"},
+            )
+            response.raise_for_status()
 
         if args.debt_scenario:
             if not args.accelerated:

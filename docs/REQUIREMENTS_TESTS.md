@@ -217,3 +217,14 @@ uv run pytest tests/test_closed_debt_retries.py tests/test_payment_error_ratio.p
 порог >20%, исключение старых ошибок, настройка окна через Config и единая проверка
 восстановления между backend. Нехватка денег не считается технической ошибкой;
 поздний дубликат уведомления не добавляет повторный результат в статистику.
+
+
+### Станции, репликация очереди и архив WAL
+
+На запущенном тестовом стенде:
+
+```sh
+uv run --no-dev --env-file .env python scripts/verify_stack.py --case stations_critical --case api_broker_failover --case wal_archive
+```
+
+Проверяем счётчик доступных ПБ и ответ 404 для неизвестной станции, оплату и возврат при одновременном отключении одного backend и лидера очереди, а также запись полного сегмента WAL. Границу хранения и защиту сегмента от перезаписи проверяет `uv run pytest tests/test_wal_archive.py`. Внешний ключ тарифа и переход со старой схемы проверяет `uv run pytest tests/test_upgrade.py`.

@@ -117,6 +117,8 @@ async def problem(request, exc):
 
 @app.exception_handler(SourceUnavailable)
 async def unavailable(request, exc):
+    if exc.name == "stations" and exc.status_code == 404:
+        return JSONResponse({"error": "STATION_NOT_FOUND"}, status_code=404)
     code = {"stations": "STATION_UNAVAILABLE", "tariffs": "TARIFF_UNAVAILABLE"}.get(
         exc.name, str(exc)
     )
@@ -152,12 +154,7 @@ class OfferRequest(BaseModel):
 
 @app.get("/v1/stations/{station_id}")
 async def station(station_id: str, user=Depends(identity), s=Depends(service)):
-    try:
-        return await s.sources.station(station_id)
-    except SourceUnavailable as exc:
-        if exc.status_code == 404:
-            raise Problem(404, "STATION_NOT_FOUND") from exc
-        raise
+    return await s.sources.station(station_id)
 
 
 @app.post("/v1/offers", status_code=201)

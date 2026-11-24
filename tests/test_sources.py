@@ -218,3 +218,27 @@ async def test_only_expired_request_keys_are_removed(system):
     assert await svc.pool.fetchval("SELECT count(*) FROM offers") == 2
     assert await svc.pool.fetchval("SELECT count(*) FROM idempotency_keys") == 1
     assert await svc.create_offer("user-b", "station", "fresh") == good
+
+
+async def test_wrong_tariff_id_is_rejected_before_caching(system, monkeypatch):
+    service, _, world = system
+    respond = world.respond
+
+    def wrong_id(request):
+        if request.url.path == "/tariff":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "other",
+                    "price_per_hour": 100,
+                    "free_period_min": 0,
+                    "default_deposit": 0,
+                },
+            )
+        return respond(request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(wrong_id)) as client:
+        monkeypatch.setattr(service.sources, "client", client)
+        with pytest.raises(SourceUnavailable):
+            await service.create_offer("alice", "station", "wrong-tariff")
+    assert await service.pool.fetchval("SELECT count(*) FROM tariffs") == 0

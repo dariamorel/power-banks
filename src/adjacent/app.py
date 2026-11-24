@@ -19,6 +19,7 @@ import orjson
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
+from rental.domain import available_count
 from rental.sources import DEFAULT_CONFIG, validated_config
 
 
@@ -217,6 +218,10 @@ def user(id: str):
 
 def get_station(data, station_id):
     if station_id not in data["stations"]:
+        if station_id not in ("some-station-id", "another-station-id", "empty-station-id") and (
+            station_id not in data.get("station_tariffs", {})
+        ):
+            raise HTTPException(404, "STATION_NOT_FOUND")
         data["stations"][station_id] = (
             []
             if station_id == "empty-station-id"
@@ -238,6 +243,7 @@ def station(id: str):
         "tariff_id": data.get("station_tariffs", {}).get(id, "tariff18"),
         "location": "Test station",
         "slots": slots,
+        "available_count": available_count(slots),
     }
 
 
@@ -301,6 +307,8 @@ def return_bank(body: ReturnBank, x_service_token: str = Header(default="")):
         order_id = data["bank_orders"].get(body.powerbank_id)
         if not order_id:
             raise HTTPException(404, "POWERBANK_NOT_ISSUED")
+        if order_id not in events:
+            get_station(data, body.station_id)
         events.setdefault(
             order_id,
             {
@@ -364,6 +372,8 @@ def deliver_return(order_id):
                 if slot.get("powerbank_id") == bank:
                     slot["powerbank_id"] = None
                     slot["empty"] = True
+        # A durable return from older versions may predate explicit station registration.
+        data.setdefault("station_tariffs", {}).setdefault(event["station_id"], "tariff18")
         target = get_station(data, event["station_id"])
         # An empty physical slot may still identify an outstanding rental.
         # Preserve that identity until its own return has been delivered.

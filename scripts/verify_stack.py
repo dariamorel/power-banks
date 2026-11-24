@@ -29,7 +29,7 @@ async def run(args):
     def endpoint(port, path):
         return f"{root}:{port + args.port_offset}{path}"
 
-    async with httpx.AsyncClient(timeout=15, limits=httpx.Limits(max_connections=200)) as client:
+    async with httpx.AsyncClient(timeout=15, limits=httpx.Limits(max_connections=450)) as client:
 
         async def request(port, method, path, expected=200, user=None, **kwargs):
             headers = dict(admin)
@@ -77,7 +77,7 @@ async def run(args):
 
         async def offer(user=None, station=None, **kwargs):
             user = user or prefix + "-" + str(uuid4())
-            station = station or prefix + "-" + str(uuid4())
+            station = station or "some-station-id"
             value = await request(
                 8000,
                 "POST",
@@ -203,6 +203,12 @@ async def run(args):
 
             async def stock_race():
                 station = prefix + "-race"
+                await request(
+                    8101,
+                    "PUT",
+                    f"/internal/stations/{station}/tariff",
+                    json={"tariff_id": "tariff18"},
+                )
                 offers = await asyncio.gather(*(offer(station=station) for _ in range(21)))
                 orders = await asyncio.gather(
                     *(
@@ -249,6 +255,16 @@ async def run(args):
 
             async def stations_critical():
                 user, station, value = await offer()
+                missing = await request(
+                    8000, "GET", f"/v1/stations/{prefix}-unknown", user=user, expected=404
+                )
+                assert missing["error"] == "STATION_NOT_FOUND"
+                _, _, missing_offer = await offer(station=f"{prefix}-unknown", expected=404)
+                assert missing_offer["error"] == "STATION_NOT_FOUND"
+                snapshot = await request(8000, "GET", f"/v1/stations/{station}", user=user)
+                assert snapshot["available_count"] == sum(
+                    not s["empty"] and s["charge"] > 0 for s in snapshot["slots"]
+                )
                 await fault(8101, True)
                 await offer(expected=503)
                 await request(
@@ -275,16 +291,14 @@ async def run(args):
                 headers = {"Authorization": "Bearer " + issue(prefix, secret)}
                 responses = await asyncio.gather(
                     *(
-                        client.get(
-                            endpoint(8000, f"/v1/stations/{prefix}-limited"), headers=headers
-                        )
-                        for _ in range(130)
+                        client.get(endpoint(8000, "/v1/stations/some-station-id"), headers=headers)
+                        for _ in range(390)
                     )
                 )
                 statuses = {
                     code: sum(r.status_code == code for r in responses) for code in (200, 429, 503)
                 }
-                assert statuses[429] > 0 and sum(statuses.values()) == 130, statuses
+                assert statuses[429] > 0 and sum(statuses.values()) == 390, statuses
                 assert all(
                     r.headers.get("retry-after") == "1" for r in responses if r.status_code == 429
                 )
@@ -378,11 +392,14 @@ async def run(args):
             await check("delayed payment callback recovered through GET", delayed_callback)
 
             async def broker_outage():
-                await stop("rabbitmq")
+                brokers = ("rabbitmq", "rabbitmq-2", "rabbitmq-3")
+                stopped.update(brokers)
+                await compose("stop", *brokers)
                 user, _, value = await offer(station=station)
                 order = await activate(user, value)
                 await until(user, order, lambda o: o["debt"] > 0)
-                await start("rabbitmq")
+                await compose("start", *brokers)
+                stopped.difference_update(brokers)
                 await finish(user, station, order)
 
             await check("RabbitMQ restart preserves commands and rental continues", broker_outage)
@@ -420,6 +437,67 @@ async def run(args):
                     await asyncio.sleep(0.5)
                 raise AssertionError(f"{node} did not reach {expected!r} for {sql}")
 
+            async def archive_segment(primary):
+                segment = await pg_value(
+                    primary, "SELECT pg_walfile_name(pg_create_restore_point('acceptance-wal'))"
+                )
+                await pg_value(primary, "SELECT pg_switch_wal()")
+                await wait_pg(
+                    primary,
+                    f"SELECT (pg_stat_file('/var/lib/postgresql/wal-archive/{segment}',true)).size = pg_size_bytes(current_setting('wal_segment_size'))",
+                    "t",
+                )
+                return segment
+
+            async def wal_archive():
+                primary = (
+                    "postgres"
+                    if await pg_value("postgres", "SELECT pg_is_in_recovery()") == "f"
+                    else "postgres-replica"
+                )
+                return {"archived_segment": await archive_segment(primary)}
+
+            await check("PostgreSQL archives a complete WAL segment", wal_archive)
+
+            async def api_broker_failover():
+                brokers = {"rabbitmq", "rabbitmq-2", "rabbitmq-3"}
+                queue_rows = await compose(
+                    "exec",
+                    "-T",
+                    "rabbitmq",
+                    "rabbitmqctl",
+                    "-q",
+                    "list_queues",
+                    "name",
+                    "type",
+                    "leader",
+                    "online",
+                    "--formatter=json",
+                )
+                queue = next(q for q in json.loads(queue_rows) if q["name"] == "payments.commands")
+                assert queue["type"] == "quorum" and len(queue["online"]) == 3, queue
+                leader = queue["leader"].split("@", 1)[1]
+                assert leader in brokers
+                running = (await compose("ps", "-q", "backend")).splitlines()
+                assert len(running) == 3
+                user, _, value = await offer(station=station)
+                order = await activate(user, value)
+                before = await until(user, order, lambda o: o["paid_amount"] > 0)
+                stopped.update(("backend", leader))
+                await compose("exec", "-T", "--index", "1", "backend", "sh", "-c", "kill -TERM 1")
+                await compose("kill", "-s", "SIGKILL", leader)
+                await until(user, order, lambda o: o["paid_amount"] > before["paid_amount"])
+                final = await finish(user, station, order)
+                assert final["paid_amount"] > 0
+                assert len((await compose("ps", "-q", "backend")).splitlines()) == 2
+                await start(leader)
+                await start("backend")
+                return {"stopped_queue_leader": leader, "available_api_replicas": 2}
+
+            await check(
+                "rental settles with one backend and the queue leader offline", api_broker_failover
+            )
+
             async def db_failover():
                 primary, replica = "postgres", "postgres-replica"
                 recovery = "SELECT pg_is_in_recovery()"
@@ -450,10 +528,12 @@ async def run(args):
                 final = await finish(user, station, order)
                 assert final["status"] == "closed" and final["paid_amount"] > before["paid_amount"]
 
+                archived = await archive_segment(replica)
                 await start(primary)
                 await wait_pg(replica, sync_peer, primary)
                 return {
                     "new_primary": replica,
+                    "archived_after_promotion": archived,
                     "rejoined_as_sync_replica": primary,
                     "order_id": order["id"],
                     "final_paid_kopecks": final["paid_amount"],
@@ -547,6 +627,8 @@ if __name__ == "__main__":
             "delayed_callback",
             "broker_outage",
             "return_replay",
+            "api_broker_failover",
+            "wal_archive",
             "db_failover",
             "db_outage",
             "buyout",

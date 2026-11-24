@@ -23,10 +23,14 @@ def operation_id(charge) -> str:
     return f"{charge['id']}:{charge['attempts']}"
 
 
+def available_count(slots):
+    return sum(not slot["empty"] and slot.get("charge", 0) > 0 for slot in slots)
+
+
 def price(station, user, tariff, config):
     from decimal import Decimal
 
-    count = sum(not slot["empty"] and slot.get("charge", 0) > 0 for slot in station["slots"])
+    count = available_count(station["slots"])
     coefficient = config.get("price_coeff_settings") or {}
     hourly = tariff["price_per_hour"]
     if count <= coefficient.get("low_stock_threshold", 2):

@@ -328,3 +328,27 @@ async def test_public_station_distinguishes_missing_from_unavailable(system, mon
         offline = await client.get("/v1/stations/offline", headers=headers)
     assert (missing.status_code, missing.json()["error"]) == (404, "STATION_NOT_FOUND")
     assert (offline.status_code, offline.json()["error"]) == (503, "STATION_UNAVAILABLE")
+
+
+@pytest.mark.parametrize(
+    ("reason", "expected_status"),
+    [("TEMPORARY_ERROR", "active"), ("INSUFFICIENT_FUNDS", "failed")],
+)
+async def test_deposit_refusal_before_issuance(system, reason, expected_status):
+    service, jobs, world = system
+    world.config["reserve_wait"] = 60
+    order = await accepted(service)
+    await jobs.dispatch_tick()
+    command = jobs.messages.pop()
+    await service.payment_result(
+        {"operation_id": command["operation_id"], "status": "failed", "reason": reason}
+    )
+    await jobs.issue_tick()
+    assert not world.operations
+    await service.pool.execute(
+        "UPDATE orders SET created_at=now()-interval '61 seconds' WHERE id=$1", order["id"]
+    )
+    await jobs.issue_tick()
+    info = await service.info("alice", order["id"])
+    assert info["status"] == expected_status
+    assert bool(world.operations) == (expected_status == "active")

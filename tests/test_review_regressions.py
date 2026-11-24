@@ -25,11 +25,14 @@ def test_one_return_cannot_delete_another_undelivered_return(tmp_path, monkeypat
     monkeypatch.setattr(stations, "STATE", tmp_path / "stations.json")
     monkeypatch.setattr(stations, "ROLE", "stations")
     for i in range(20):
-        stations.eject(stations.Eject(station_id="one", operation_id=f"o-{i}"), stations.TOKEN)
+        stations.eject(
+            stations.Eject(station_id="some-station-id", operation_id=f"o-{i}"), stations.TOKEN
+        )
     monkeypatch.setattr(httpx, "post", lambda *a, **kw: httpx.Response(503))
     with pytest.raises(HTTPException):
         stations.return_bank(
-            stations.ReturnBank(station_id="one", powerbank_id="one-pb-20"), stations.TOKEN
+            stations.ReturnBank(station_id="some-station-id", powerbank_id="some-station-id-pb-20"),
+            stations.TOKEN,
         )
     monkeypatch.setattr(
         httpx,
@@ -39,7 +42,8 @@ def test_one_return_cannot_delete_another_undelivered_return(tmp_path, monkeypat
         ),
     )
     stations.return_bank(
-        stations.ReturnBank(station_id="one", powerbank_id="one-pb-1"), stations.TOKEN
+        stations.ReturnBank(station_id="some-station-id", powerbank_id="some-station-id-pb-1"),
+        stations.TOKEN,
     )
     with stations.state() as data:
         assert "o-19" in data["returns_by_order"]
@@ -247,6 +251,7 @@ async def test_early_return_retries_for_its_actual_order(system, monkeypatch):
                 )
 
         monkeypatch.setattr(stations.app.state, "return_client", ReturnClient(), raising=False)
+        stations.station_tariff("station", stations.StationTariff(tariff_id="t"), stations.TOKEN)
         source = svc.sources.request
         lose_response = False
 
@@ -287,10 +292,12 @@ def test_old_ack_cannot_consume_the_next_return(tmp_path, monkeypatch):
     monkeypatch.setattr(stations, "ROLE", "stations")
 
     def issue(order):
-        return stations.eject(stations.Eject(station_id="one", operation_id=order), stations.TOKEN)
+        return stations.eject(
+            stations.Eject(station_id="some-station-id", operation_id=order), stations.TOKEN
+        )
 
     bank = issue("first")["powerbank_id"]
-    physical = stations.ReturnBank(station_id="one", powerbank_id=bank)
+    physical = stations.ReturnBank(station_id="some-station-id", powerbank_id=bank)
     first_delivery = True
 
     class Client:

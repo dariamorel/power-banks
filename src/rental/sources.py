@@ -11,6 +11,7 @@ from time import monotonic
 import httpx
 
 from rental.cache import FreshLRU
+from rental.domain import available_count
 from rental.settings import Settings
 
 TARIFF_MISS_TTL = 2  # seconds
@@ -127,7 +128,7 @@ class Sources:
             ):
                 raise ValueError("invalid user profile")
             if path == "/tariff" and (
-                "id" not in result
+                result.get("id") != kwargs["params"]["id"]
                 or any(
                     type(result.get(k)) is not int or result[k] < 0
                     for k in ("price_per_hour", "free_period_min", "default_deposit")
@@ -166,7 +167,11 @@ class Sources:
             return deepcopy(self._config)
 
     async def station(self, station_id: str):
-        return await self.request("stations", "GET", "/station-data", params={"id": station_id})
+        station = await self.request("stations", "GET", "/station-data", params={"id": station_id})
+        # The starter Stations API supplies only slots.
+        if "available_count" not in station:
+            station["available_count"] = available_count(station["slots"])
+        return station
 
     async def user(self, user_id: str):
         try:

@@ -3,7 +3,7 @@ x-source: &source
   environment: &environment
     SERVICE_TOKEN: ${SERVICE_TOKEN:-local-development-only}
     STATE_FILE: /data/state.json
-    BACKEND_URL: http://backend:8000
+    BACKEND_URL: http://gateway:8000
   tmpfs:
     - /tmp
 x-postgres: &postgres-node
@@ -21,6 +21,18 @@ x-postgres: &postgres-node
     interval: 2s
     timeout: 3s
     retries: 45
+x-rabbit: &rabbit-node
+  build: ./infra/rabbitmq
+  environment:
+    RABBITMQ_DEFAULT_USER: rental
+    RABBITMQ_DEFAULT_PASS: ${RABBIT_PASSWORD:-rental}
+    RABBITMQ_ERLANG_COOKIE: ${RABBIT_CLUSTER_COOKIE:-local-rental-cluster-cookie}
+    RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: '+S 2:2'
+  healthcheck:
+    test: [CMD, rabbitmq-diagnostics, -q, check_running]
+    interval: 5s
+    timeout: 5s
+    retries: 35
 services:
   backend:
     build: .
@@ -29,14 +41,15 @@ services:
       SERVICE_TOKEN: ${SERVICE_TOKEN:-local-development-only}
       AUTH_SECRET: ${AUTH_SECRET:-local-demo-auth-secret}
       DATABASE_URL: postgresql://rental:${POSTGRES_PASSWORD:-rental}@postgres-router:5432/rental
-      RABBIT_URL: amqp://rental:${RABBIT_PASSWORD:-rental}@rabbitmq:5672/
+      RABBIT_URL: amqp://rental:${RABBIT_PASSWORD:-rental}@gateway:5672/
       STATIONS_URL: http://stations:8000
       TARIFFS_URL: http://tariffs:8000
       USERS_URL: http://users:8000
       CONFIG_URL: http://config:8000
       PAYMENTS_URL: http://payments:8000
       MAX_CONCURRENT_REQUESTS: ${MAX_CONCURRENT_REQUESTS:-100}
-    ports: ['127.0.0.1:8000:8000']
+    deploy:
+      replicas: 3
     healthcheck:
       test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
       interval: 2s
@@ -47,6 +60,12 @@ services:
         condition: service_healthy
       rabbitmq:
         condition: service_healthy
+      rabbitmq-2:
+        condition: service_healthy
+      rabbitmq-3:
+        condition: service_healthy
+      gateway:
+        condition: service_started
   payments:
     build: .
     command: [uvicorn, 'adjacent.payments:app', --host, '0.0.0.0', --port, '8000']
@@ -56,12 +75,18 @@ services:
       PAYMENTS_RECOVERY_INTERVAL_SECONDS: ${PAYMENTS_RECOVERY_INTERVAL_SECONDS:-60}
       PAYMENTS_REQUESTS_PER_SECOND: ${PAYMENTS_REQUESTS_PER_SECOND:-150}
       STATE_FILE: /data/payments.json
-      RABBIT_URL: amqp://rental:${RABBIT_PASSWORD:-rental}@rabbitmq:5672/
+      RABBIT_URL: amqp://rental:${RABBIT_PASSWORD:-rental}@gateway:5672/
     ports: ['127.0.0.1:8105:8000']
     volumes: [payments-data:/data]
     depends_on:
       rabbitmq:
         condition: service_healthy
+      rabbitmq-2:
+        condition: service_healthy
+      rabbitmq-3:
+        condition: service_healthy
+      gateway:
+        condition: service_started
   postgres:
     <<: *postgres-node
     environment:
@@ -69,7 +94,7 @@ services:
       PATRONI_NAME: postgres
       PATRONI_POSTGRESQL_CONNECT_ADDRESS: postgres:5432
       PATRONI_RESTAPI_CONNECT_ADDRESS: postgres:8008
-    volumes: [postgres-data:/var/lib/postgresql/data]
+    volumes: [postgres-data:/var/lib/postgresql/data, wal-archive:/var/lib/postgresql/wal-archive]
   postgres-replica:
     <<: *postgres-node
     environment:
@@ -79,7 +104,7 @@ services:
       PATRONI_POSTGRESQL_DATA_DIR: /var/lib/postgresql/data/pgdata
       PATRONI_POSTGRESQL_CONNECT_ADDRESS: postgres-replica:5432
       PATRONI_RESTAPI_CONNECT_ADDRESS: postgres-replica:8008
-    volumes: [postgres-replica-data:/var/lib/postgresql/data]
+    volumes: [postgres-replica-data:/var/lib/postgresql/data, wal-archive:/var/lib/postgresql/wal-archive]
   postgres-coordinator:
     image: quay.io/coreos/etcd:v3.5.21
     command: [etcd, --data-dir=/etcd-data, --listen-client-urls=http://0.0.0.0:2379, --advertise-client-urls=http://postgres-coordinator:2379]
@@ -98,18 +123,25 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
+  gateway:
+    build: ./infra/haproxy
+    command: [haproxy, -f, /etc/haproxy/gateway.cfg]
+    ports: ['127.0.0.1:8000:8000', '127.0.0.1:5672:5672', '127.0.0.1:15672:15672']
   rabbitmq:
-    image: rabbitmq:4-management-alpine
-    environment:
-      RABBITMQ_DEFAULT_USER: rental
-      RABBITMQ_DEFAULT_PASS: ${RABBIT_PASSWORD:-rental}
-    ports: ['127.0.0.1:5672:5672', '127.0.0.1:15672:15672']
-    volumes: [rabbit-data:/var/lib/rabbitmq]
-    healthcheck:
-      test: [CMD, rabbitmq-diagnostics, -q, ping]
-      interval: 5s
-      timeout: 5s
-      retries: 20
+    <<: *rabbit-node
+    hostname: rabbitmq
+    volumes:
+      - rabbit-node-1:/var/lib/rabbitmq
+  rabbitmq-2:
+    <<: *rabbit-node
+    hostname: rabbitmq-2
+    volumes:
+      - rabbit-node-2:/var/lib/rabbitmq
+  rabbitmq-3:
+    <<: *rabbit-node
+    hostname: rabbitmq-3
+    volumes:
+      - rabbit-node-3:/var/lib/rabbitmq
   stations:
     <<: *source
     environment:
@@ -146,7 +178,10 @@ volumes:
   postgres-data:
   postgres-replica-data:
   postgres-coordinator-data:
-  rabbit-data:
+  rabbit-node-1:
+  rabbit-node-2:
+  rabbit-node-3:
+  wal-archive:
   stations-data:
   tariffs-data:
   users-data:
