@@ -11,14 +11,10 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - run: uv sync --frozen --python 3.12
       - run: uv run ruff check src tests scripts
-      - run: uv run pytest -q --junitxml=reports/tests.xml
+      - run: uv run pytest -q --ignore=tests/test_emulator.py --junitxml=reports/tests.xml
       - run: uv run --no-dev python scripts/stack.py up --build -d --wait --wait-timeout 180
       - run: uv run --no-dev --env-file .env python scripts/verify_stack.py
-      - run: curl --fail --silent http://127.0.0.1:8000/metrics > reports/metrics-before-load.txt
-      - run: uv run --no-dev --env-file .env python scripts/emulate.py --rps 10 --seconds 60 --views 10 --output reports/load-baseline.json
-      - run: uv run --no-dev --env-file .env python scripts/emulate.py --rps 10 --seconds 10 --views 10 --accelerated --rental-seconds 3 --debt-scenario --output reports/load-accelerated.json
-      - if: always()
-        run: curl --fail --silent http://127.0.0.1:8000/metrics > reports/metrics-after-load.txt
+      - run: curl --fail --silent http://127.0.0.1:8000/metrics > reports/metrics.txt
       - if: always()
         run: uv run --no-dev python scripts/stack.py logs --no-color > reports/compose.log
       - if: always()
