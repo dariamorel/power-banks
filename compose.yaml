@@ -29,7 +29,8 @@ x-rabbit: &rabbit-node
     RABBITMQ_ERLANG_COOKIE: ${RABBIT_CLUSTER_COOKIE:-local-rental-cluster-cookie}
     RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: '+S 2:2'
   healthcheck:
-    test: [CMD, rabbitmq-diagnostics, -q, check_running]
+    # On a fresh volume the server must create its own cookie before the first CLI call.
+    test: [CMD, su-exec, rabbitmq, sh, -c, 'test -s /var/lib/rabbitmq/.erlang.cookie && exec rabbitmq-diagnostics -q check_running']
     interval: 5s
     timeout: 5s
     retries: 35
