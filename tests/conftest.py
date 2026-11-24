@@ -96,7 +96,7 @@ async def system(postgres_url, tmp_path, monkeypatch):
     pool = await connect(postgres_url)
     async with pool.acquire() as c:
         await c.execute(
-            "TRUNCATE offers,orders,charges,debts,idempotency_keys,stations,powerbanks,tariffs,configs CASCADE"
+            "TRUNCATE offers,orders,charges,debts,idempotency_keys,stations,powerbanks,tariffs,configs,payment_outcome_windows CASCADE"
         )
         await c.execute("""UPDATE payment_delivery_control SET failures=0,generation=0,
             paused_until=NULL,probe_until=NULL,recovering_until=NULL,requests=0,

@@ -64,6 +64,7 @@ async def test_outage_then_recovery_pays_every_order_without_user_head_of_line_b
     with provider_state.state() as data:
         data["offline"] = True
     world.config["retry_interval"] = 0.1  # Accelerate recovery only, no production-default change.
+    world.config["closed_debt_retry_interval"] = 0.1
     service.sources._config_at = float("-inf")
     await service.sources.config()
 
@@ -113,6 +114,7 @@ async def test_outage_then_recovery_pays_every_order_without_user_head_of_line_b
         await connection.execute(
             "UPDATE charges SET next_retry_at=now()-interval '1 second' WHERE status='failed'"
         )
+        await connection.execute("UPDATE orders SET next_debt_retry_at=now()-interval '1 second'")
         await connection.execute(
             "UPDATE payment_delivery_control SET paused_until=now()-interval '1 second'"
         )
@@ -179,6 +181,7 @@ async def test_outage_then_recovery_pays_every_order_without_user_head_of_line_b
                 )  # Insufficient funds must not suspend all other users.
             with provider_state.state() as data:
                 data["balances"][unfunded_user] = initial_balance
+            await service.pay_debt(unfunded_user, "repay-after-top-up")
             settled += await wait_until_settled([unfunded_user])
         assert len(settled) == 18
         assert all(info["status"] == "closed" and info["debt"] == 0 for info in settled)

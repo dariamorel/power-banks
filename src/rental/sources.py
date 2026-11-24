@@ -17,6 +17,11 @@ DEFAULT_CONFIG = {
     "tariff_ttl": 600,
     "billing_period": 1800,
     "retry_interval": 60,
+    "closed_debt_retry_interval": 3600,
+    "closed_debt_retry_limit": 3,
+    "payments_error_window": 1800,
+    "payments_error_min_samples": 10,
+    "payments_error_threshold": 0.2,
     "payments_requests_per_second": 50,
     "reserve_wait": 2,
     "max_debt_R": 300000,
@@ -96,6 +101,10 @@ class Sources:
                         "tariff_ttl",
                         "billing_period",
                         "retry_interval",
+                        "closed_debt_retry_interval",
+                        "closed_debt_retry_limit",
+                        "payments_error_window",
+                        "payments_error_min_samples",
                         "payments_requests_per_second",
                         "reserve_wait",
                         "max_debt_R",
@@ -105,6 +114,11 @@ class Sources:
                             raise ValueError(f"invalid config {name}")
                     if type(merged["payments_requests_per_second"]) is not int:
                         raise ValueError("payments_requests_per_second must be integer")
+                    for name in ("closed_debt_retry_limit", "payments_error_min_samples"):
+                        if type(merged[name]) is not int:
+                            raise ValueError(f"{name} must be integer")
+                    if not 0 < merged["payments_error_threshold"] < 1:
+                        raise ValueError("payments_error_threshold must be between zero and one")
                     if type(merged["max_debt_for_new_order"]) is not int:
                         raise ValueError("max_debt_for_new_order must be integer kopecks")
                     if type(merged["max_debt_R"]) is not int:

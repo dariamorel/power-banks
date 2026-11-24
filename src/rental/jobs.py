@@ -9,6 +9,7 @@ from time import monotonic
 import aio_pika
 
 from rental.domain import accrued, debt_limit_at, operation_id
+from rental.payment_failures import failure_category
 from rental.service import utcnow
 from rental.sources import SourceUnavailable
 
@@ -169,9 +170,15 @@ class Jobs:
                             "payment_status_unavailable operation_id=%s", operation_id(charge)
                         )
                 else:
-                    await self.payment_control.success(permit, cfg)
+                    if (
+                        result["status"] == "failed"
+                        and failure_category(result.get("reason")) == "temporary"
+                    ):
+                        await self.payment_control.failure(permit, cfg)
+                    else:
+                        await self.payment_control.success(permit, cfg)
                     if result["status"] in ("succeeded", "failed"):
-                        await self.service.payment_result(result)
+                        await self.service.payment_result(result, availability_recorded=True)
                 if permit.probe:
                     break
 
@@ -270,10 +277,12 @@ class Jobs:
             if amount - paid >= order["buyout_limit"]:
                 await c.execute(
                     """UPDATE orders SET status='bought_out',bought_out=true,
-                    finished_at=$2,total_amount=$3,next_charge_at=NULL WHERE id=$1""",
+                    finished_at=$2,total_amount=$3,next_charge_at=NULL,
+                    next_debt_retry_at=COALESCE(next_debt_retry_at,$4) WHERE id=$1""",
                     order["id"],
                     deadline,
                     amount,
+                    now + timedelta(seconds=cfg["closed_debt_retry_interval"]),
                 )
                 await c.execute(
                     "UPDATE powerbanks SET status='sold' WHERE id=$1", order["powerbank_id"]
@@ -283,6 +292,8 @@ class Jobs:
         order = dict(await c.fetchrow("SELECT * FROM orders WHERE id=$1", order["id"]))
         if order["status"] in ("closed", "bought_out", "failed"):
             await self.service.reconcile_closed(c, order)
+            if order["status"] != "failed":
+                await self.retry_closed_debt(c, order, cfg, now)
         elif order["status"] == "active" and order["next_charge_at"] <= now:
             unpaid = await c.fetchval(
                 "SELECT 1 FROM charges WHERE order_id=$1 AND kind='final' AND status IN ('pending','failed')",
@@ -309,9 +320,44 @@ class Jobs:
                 SELECT 1 FROM orders o WHERE o.id=charges.order_id
                 AND (o.status!='active' OR o.next_charge_at<=$2)))
             AND (kind IN ('final','refund','compensation') OR
-                 (kind='hold' AND failure_category='temporary'))""",
+                 (kind='hold' AND failure_category='temporary'))
+            AND NOT(kind='final' AND EXISTS(
+                SELECT 1 FROM orders o WHERE o.id=charges.order_id
+                AND o.status IN ('closed','bought_out')))""",
             order["id"],
             now,
+        )
+
+    async def retry_closed_debt(self, c, order, cfg, now):
+        if order["debt_retry_count"] >= cfg["closed_debt_retry_limit"]:
+            await c.execute("UPDATE orders SET next_debt_retry_at=NULL WHERE id=$1", order["id"])
+            return
+        due = order["next_debt_retry_at"]
+        if due is None:
+            await c.execute(
+                "UPDATE orders SET next_debt_retry_at=$2 WHERE id=$1",
+                order["id"],
+                now + timedelta(seconds=cfg["closed_debt_retry_interval"]),
+            )
+            return
+        if due > now:
+            return
+        head = await c.fetchrow(
+            """SELECT * FROM charges WHERE order_id=$1 AND kind='final'
+            AND status IN ('pending','failed') ORDER BY created_at,id LIMIT 1""",
+            order["id"],
+        )
+        if (
+            head is None
+            or head["status"] != "failed"
+            or head["failure_category"] not in ("insufficient_funds", "temporary")
+            or (head["next_retry_at"] and head["next_retry_at"] > now)
+        ):
+            return
+        await c.execute(
+            """UPDATE charges SET status='pending',attempts=attempts+1,post_return_retry=true,
+            published_at=NULL,next_retry_at=NULL,next_check_at=NULL WHERE id=$1""",
+            head["id"],
         )
 
     async def dispatch(self, c, order, cfg):

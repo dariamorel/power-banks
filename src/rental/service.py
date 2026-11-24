@@ -296,6 +296,18 @@ class RentalService:
                 "settled" if row["settled_at"] else "requires_attention" if failure else "pending"
             )
             amount = accrued(row, utcnow(), paid)
+            if (
+                payment_status == "pending"
+                and row["status"] in ("closed", "bought_out")
+                and row["debt_retry_count"] > 0
+                and row["next_debt_retry_at"] is None
+                and amount > paid
+                and not await c.fetchval(
+                    "SELECT 1 FROM charges WHERE order_id=$1 AND kind='final' AND status='pending'",
+                    row["id"],
+                )
+            ):
+                payment_status = "awaiting_manual_payment"
             return row | {
                 "accrued_amount": amount,
                 "paid_amount": int(paid),
@@ -370,7 +382,7 @@ class RentalService:
                     await self.charge(c, order, "final", remaining, f"manual:{cost}:{paid}")
                 await c.execute(
                     """UPDATE charges SET status='pending',attempts=attempts+1,
-                    published_at=NULL,next_retry_at=NULL,next_check_at=NULL
+                    published_at=NULL,next_retry_at=NULL,next_check_at=NULL,post_return_retry=false
                     WHERE order_id=$1 AND kind='final' AND status='failed'
                     AND failure_category IN ('insufficient_funds','temporary')""",
                     order["id"],
@@ -416,6 +428,7 @@ class RentalService:
     async def returned(self, station_id, powerbank_id, returned_at):
         if returned_at > utcnow() + timedelta(seconds=5):
             raise Problem(400, "INVALID_RETURN_TIME")
+        config = await self.sources.config()
         async with self.pool.acquire() as c, c.transaction():
             order = await c.fetchrow(
                 """SELECT * FROM orders WHERE powerbank_id=$1
@@ -442,7 +455,8 @@ class RentalService:
             updated = await c.fetchrow(
                 """UPDATE orders SET status=$2,finished_at=$3,finish_station_id=$4,
                 accrued_amount=$5,total_amount=$5,next_charge_at=NULL,bought_out=$6,
-                buyout_at=$7,settled_at=NULL,updated_at=now() WHERE id=$1 RETURNING *""",
+                buyout_at=$7,next_debt_retry_at=COALESCE(next_debt_retry_at,$8),
+                settled_at=NULL,updated_at=now() WHERE id=$1 RETURNING *""",
                 order["id"],
                 status,
                 finished,
@@ -450,6 +464,7 @@ class RentalService:
                 amount,
                 status == "bought_out",
                 deadline,
+                utcnow() + timedelta(seconds=config["closed_debt_retry_interval"]),
             )
             await c.execute(
                 "UPDATE powerbanks SET status=$2,station_id=$3,updated_at=now() WHERE id=$1",
@@ -461,7 +476,7 @@ class RentalService:
             await self.update_debt(c, order["user_id"])
             return {"order_id": order["id"], "status": status}
 
-    async def payment_result(self, result):
+    async def payment_result(self, result, *, availability_recorded=False):
         config = await self.sources.config()
         try:
             charge_id, attempt = result["operation_id"].rsplit(":", 1)
@@ -492,6 +507,23 @@ class RentalService:
                     await c.execute(
                         "UPDATE orders SET next_charge_at=$2 WHERE id=$1", order_id, retry
                     )
+            if charge["kind"] == "final" and order["status"] in ("closed", "bought_out"):
+                used = order["debt_retry_count"]
+                if charge["post_return_retry"] and category != "temporary":
+                    used += 1
+                next_debt_retry = (
+                    None
+                    if used >= config["closed_debt_retry_limit"]
+                    else utcnow() + timedelta(seconds=config["closed_debt_retry_interval"])
+                )
+                await c.execute(
+                    "UPDATE orders SET debt_retry_count=$2,next_debt_retry_at=$3 WHERE id=$1",
+                    order_id,
+                    used,
+                    next_debt_retry,
+                )
+                if category in ("insufficient_funds", "temporary"):
+                    retry = next_debt_retry
             if category == "permanent":
                 log.error(
                     "payment_requires_attention operation_id=%s reason=%s",
@@ -500,7 +532,7 @@ class RentalService:
                 )
             await c.execute(
                 """UPDATE charges SET status=$2,next_retry_at=$3,hold_id=COALESCE($4,hold_id),
-                failure_reason=$5,failure_category=$6 WHERE id=$1""",
+                failure_reason=$5,failure_category=$6,post_return_retry=false WHERE id=$1""",
                 charge_id,
                 result["status"],
                 retry,
@@ -528,8 +560,8 @@ class RentalService:
                 )
             await self.reconcile_closed(c, order)
             await self.update_debt(c, order["user_id"])
-        if category == "temporary":
-            await self.payment_control.temporary_failure(config)
+        if not availability_recorded:
+            await self.payment_control.record_result(config, failed=category == "temporary")
         log.info(
             "payment_result order_id=%s operation_id=%s kind=%s status=%s",
             order_id,

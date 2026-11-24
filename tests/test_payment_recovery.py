@@ -53,12 +53,12 @@ async def test_outage_pauses_all_orders_and_only_one_probe_across_backends(syste
 
     monkeypatch.setattr(s.sources, "request", count)
     await j.reconcile_tick()
-    assert len(calls) == 3  # Shared pause after three errors, not fifteen GET requests.
+    assert len(calls) == 10  # Minimum sample reached; all ten requests failed.
     second_backend = MemoryDeliveryJobs(s)
     await accepted(s, "during-outage")
     for _ in range(10):
         await asyncio.gather(j.payments_tick(), second_backend.payments_tick())
-    assert len(calls) == 3
+    assert len(calls) == 10
     assert len(j.messages) == 15 and second_backend.messages == []
     async with s.pool.acquire() as c:
         assert await c.fetchval("SELECT count(*) FROM charges WHERE status='pending'") == 16
@@ -66,7 +66,7 @@ async def test_outage_pauses_all_orders_and_only_one_probe_across_backends(syste
             "UPDATE payment_delivery_control SET paused_until=now()-interval '1 second'"
         )
     await asyncio.gather(j.reconcile_tick(), second_backend.reconcile_tick())
-    assert calls[3:] == ["/health"]  # Exactly one probe for the whole fleet.
+    assert calls[10:] == ["/health"]  # Exactly one probe for the whole fleet.
     world.offline.clear()
     async with s.pool.acquire() as c:
         await c.execute(
@@ -87,6 +87,8 @@ async def test_request_limit_and_half_open_probe_survive_control_restart(system)
     controllers = [PaymentControl(s.pool), PaymentControl(s.pool)]
     permits = await asyncio.gather(*(controllers[i % 2].acquire(cfg) for i in range(12)))
     assert sum(p is not None for p in permits) == 3
+    for _ in range(7):
+        await controllers[0].record_result(cfg, failed=False)
     for permit in [p for p in permits if p]:
         await controllers[0].failure(permit, cfg)
     fresh = PaymentControl(s.pool)
@@ -186,7 +188,7 @@ async def test_one_ambiguous_operation_does_not_get_retried_before_get(system):
 
 async def test_temporary_provider_failures_pause_but_insufficient_funds_do_not(system):
     s, j, _ = system
-    orders = [await active(s, j, user=f"user-{i}") for i in range(3)]
+    orders = [await active(s, j, user=f"user-{i}") for i in range(5)]
     for order in orders:
         await age(s, order, 10)
     await j.tick()

@@ -48,8 +48,14 @@ class PaymentControl:
             return Permit(row["generation"], False)
 
     async def success(self, permit, cfg):
-        async with self.pool.acquire() as c:
+        async with self.pool.acquire() as c, c.transaction():
+            row = await c.fetchrow(
+                "SELECT *,clock_timestamp() AS current_time FROM payment_delivery_control WHERE id FOR UPDATE"
+            )
+            if row["generation"] != permit.generation:
+                return
             if permit.probe:
+                await c.execute("DELETE FROM payment_outcome_windows")
                 await c.execute(
                     """UPDATE payment_delivery_control SET failures=0,paused_until=NULL,
                     probe_until=NULL,recovering_until=clock_timestamp()+$2::interval,
@@ -58,12 +64,8 @@ class PaymentControl:
                     permit.generation,
                     timedelta(seconds=cfg["retry_interval"]),
                 )
-            else:
-                await c.execute(
-                    "UPDATE payment_delivery_control SET failures=0 "
-                    "WHERE id AND generation=$1 AND paused_until IS NULL",
-                    permit.generation,
-                )
+            elif row["paused_until"] is None:
+                await self._record(c, row, cfg, False)
 
     async def failure(self, permit, cfg):
         async with self.pool.acquire() as c, c.transaction():
@@ -75,28 +77,56 @@ class PaymentControl:
                 row["paused_until"] is not None and not permit.probe
             ):
                 return
-            failures = row["failures"] + 1
-            recovering = (
-                row["recovering_until"] is not None
-                and row["recovering_until"] > row["current_time"]
-            )
-            if permit.probe or failures >= 3 or recovering:
+            if permit.probe:
                 await c.execute(
                     """UPDATE payment_delivery_control SET failures=$1,
                     paused_until=clock_timestamp()+$2::interval,probe_until=NULL,
                     recovering_until=NULL,generation=generation+1 WHERE id""",
-                    failures,
+                    row["failures"] + 1,
                     timedelta(seconds=cfg["retry_interval"]),
                 )
             else:
-                await c.execute(
-                    "UPDATE payment_delivery_control SET failures=$1 WHERE id", failures
-                )
+                await self._record(c, row, cfg, True)
+
+    async def _record(self, c, row, cfg, failed):
+        now = row["current_time"]
+        cutoff = now - timedelta(seconds=cfg["payments_error_window"])
+        await c.execute(
+            "DELETE FROM payment_outcome_windows WHERE bucket_start<date_trunc('second',$1::timestamptz)",
+            cutoff,
+        )
+        await c.execute(
+            """INSERT INTO payment_outcome_windows VALUES(date_trunc('second',$1::timestamptz),$2,$3)
+            ON CONFLICT(bucket_start) DO UPDATE SET successes=payment_outcome_windows.successes+$2,
+            failures=payment_outcome_windows.failures+$3""",
+            now,
+            int(not failed),
+            int(failed),
+        )
+        total, failures = await c.fetchrow(
+            "SELECT sum(successes+failures)::bigint,sum(failures)::bigint FROM payment_outcome_windows"
+        )
+        if (
+            total >= cfg["payments_error_min_samples"]
+            and failures / total > cfg["payments_error_threshold"]
+        ):
+            await c.execute(
+                """UPDATE payment_delivery_control SET failures=$1,
+                paused_until=clock_timestamp()+$2::interval,probe_until=NULL,
+                recovering_until=NULL,generation=generation+1 WHERE id""",
+                failures,
+                timedelta(seconds=cfg["retry_interval"]),
+            )
+        else:
+            await c.execute("UPDATE payment_delivery_control SET failures=$1 WHERE id", failures)
+
+    async def record_result(self, cfg, *, failed):
+        async with self.pool.acquire() as c, c.transaction():
+            row = await c.fetchrow(
+                "SELECT *,clock_timestamp() AS current_time FROM payment_delivery_control WHERE id FOR UPDATE"
+            )
+            if row["paused_until"] is None:
+                await self._record(c, row, cfg, failed)
 
     async def temporary_failure(self, cfg):
-        async with self.pool.acquire() as c:
-            generation = await c.fetchval(
-                "SELECT generation FROM payment_delivery_control WHERE id AND paused_until IS NULL"
-            )
-        if generation is not None:
-            await self.failure(Permit(generation, False), cfg)
+        await self.record_result(cfg, failed=True)
