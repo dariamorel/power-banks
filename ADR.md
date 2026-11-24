@@ -98,51 +98,32 @@
 ### 3.1. Что храним локально и зачем
 
 stations, tariffs, users, configs - внешние источники истины, но нужно быть независимым от них в части:
-- фолбэк, когда внешний сервис недоступен (NFR-06/07/08, FR-11);
-- снапшот цены в оффере/заказе, чтобы условия аренды не менялись при обновлении тарифа (FR-02);
+- фолбэк, когда внешний сервис недоступен;
+- снапшот цены в оффере/заказе, чтобы условия аренды не менялись при обновлении тарифа;
 
 ### 3.2. Таблицы
 
 | Таблица            | Поля                                                                                                                                                                                                                                                                                                            | Зачем / где используется                                                                                                                       |
 | ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `tariffs`          | `trf_id` PK, `price_per_hour`, `fetched_at`                                                                                                                                                                                                                                   | Тарифы для ручки `POST /v1/offers` + используем если кэш пуст (NFR-08)                                                                         |
+| `tariffs`          | `trf_id` PK, `price_per_hour`, `fetched_at`                                                                                                                                                                                                                                   | Тарифы для ручки `POST /v1/offers` + используем если кэш пуст                                                                         |
 | `configs`          | `key` PK, `value jsonb`, `updated_at`                                                                                                                                                                                                                                                                           | последняя известная конфигурация (`offer_ttl`, `billing_period`, `debt_limit`, `last_banks_increase`), что есть запасной вариант кэша (NFR-07) |
-| `offers`           | `offer_id` PK, `user_id`, `station_id`, `powerbank_id`, `tariff_id` FK, `price_per_hour`, `status(active/consumed/expired/cancelled)`, `created_at`, `expires_at`                                                                                                                                          | `POST /v1/offers`, `GET /v1/offers/{id}`, `DELETE`; цена фиксируется в оффере (FR-01/02/03)                                                    |
-| `orders`           | `order_id` PK, `user_id`, `offer_id` FK UNIQUE, `powerbank_id`, `start_station_id`, `finish_station_id`, `price_per_hour`, `status(starting/active/closed/failed/bought_out)`, `started_at`, `finished_at`, `total_amount`, `bought_out`, `updated_at` | `POST /v1/offers/{offerId}/orders`, `GET /v1/orders/current`; FR-05/06/07/10                                                                   |
-| `charges`          | `charge_id` PK, `order_id` FK, `user_id`, `hold_id`, `kind(hold/final/refund)`, `amount`, `period_key`, `status(pending/succeeded/failed)`, `attempts`, `next_retry_at`, `created_at`; UNIQUE(`order_id`,`kind`,`period_key`)                                                                                                        | один платеж на период аренды, повторные попытки, долг (FR-07/08/09)                                                                            |
+| `offers`           | `offer_id` PK, `user_id`, `station_id`, `powerbank_id`, `tariff_id` FK, `price_per_hour`, `status(active/consumed/expired/cancelled)`, `created_at`, `expires_at`                                                                                                                                          | `POST /v1/offers`, `GET /v1/offers/{id}`, `DELETE`; цена фиксируется в оффере (выполняем FR-01/02/03)                                                    |
+| `orders`           | `order_id` PK, `user_id`, `offer_id` FK UNIQUE, `powerbank_id`, `start_station_id`, `finish_station_id`, `price_per_hour`, `status(active/closed/failed/bought_out)`, `started_at`, `finished_at`, `total_amount`, `updated_at` | `POST /v1/offers/{offerId}/orders`, `GET /v1/orders/current`; FR-05/06/07/10                                                                   |
+| `charges`          | `charge_id` PK, `order_id` FK, `user_id`, `amount`, `period_key`, `status(pending/succeeded/failed)`, `attempts`, `next_retry_at`, `created_at`; UNIQUE(`order_id`,`period_key`)                                                                                                        | один платеж на период аренды, повторные попытки, долг (FR-07/08/09)                                                                            |
 | `debts`            | `user_id` PK, `total_amount`, `updated_at`                                                                                                                                                                                                                                                                      | быстрый ответ `GET /v1/me/debt` (FR-08)                                                                                                        |
-| `idempotency_keys` | `key`, `user_id`, `endpoint`, `request_hash`, `response_code`, `response_body jsonb`, `created_at`, `expires_at`; UNIQUE(`user_id`,`endpoint`,`key`)                                                                                                                                                            | сохраняем ответ сервера для исключения повторов операции из-за ошибок сети, клиента и пр. (чтобы выполнить NFR-04 по идемпотентности)                                                                                     |
 
-Для `orders.user_id` и `orders.powerbank_id` нужны отдельные частичные UNIQUE-индексы с условием `status IN ('starting', 'active')`: после закрытия аренды пользователь и ПБ могут участвовать в новой. `offer_id` уникален для всей истории.
 
-## 4. Идемпотентность
+## 4. Идемпотентность в разрезе всей аренды ПБ
 
-### 4.1. Уровни
-
-| Уровень | Механизм                                       | Чего позволяет избежать                                                |
-| ------- | ---------------------------------------------- | ---------------------------------------------------------------------- |
-| HTTP    | `Idempotency-Key` + таблица `idempotency_keys` | повторный POST от мобильного клиента (обрыв сети, двойной тап, ретрай) |
-| Бизнес  | уникальные ключи                               | повторная выдача, двойное списание, двойной возврат                    |
-
-**Как устроен HTTP-уровень.** Клиент присылает хэш как Idempotency-Key, а сервер хранит пару в idempotency_keys (UNIQUE по user_id + endpoint + key). От этих двух идентификаторов отстраивается идемпотентность:
-- `POST /v1/offers` - на клиентском Idempotency-Key;
-- `POST /v1/offers/{offerId}/orders` и `DELETE /v1/offers/{offerId}` - на offerId: оффер можно потребить или отменить только один раз.
-
-Поведение при повторе:
-- если тот же ключ и то же тело, мы отдаём сохраненный response_body;
-- если тот же ключ, другое тело ведет к ошибке 409 IDEMPOTENCY_CONFLICT;
-- записи чистятся по expires_at (24 ч).
-
-### 4.2. Бизнес-идемпотентность
-
-| Операция | Естественный ключ | Гарантия |
+| Операции в аренде ПБ | Естественный ключ | Что происходит при повторе |
 | --- | --- | --- |
-| Создание оффера | `idempotency_keys` по `user_id + endpoint + key` | повторный запрос возвращает тот же оффер, второй не создаётся |
-| Потребление оффера | `UPDATE offers … WHERE status='active' RETURNING` | оффер потребляется ровно один раз (FR-03/04) |
-| Старт аренды | `ux_orders_offer` + частичные UNIQUE по `user_id` и `powerbank_id` | второй параллельный запрос падает на уникальном индексе → 409, второй ПБ не выдаётся (FR-13) |
-| Периодическое списание | `charges` UNIQUE(`order_id`,`kind`,`period_key`) | дубль задачи не даёт второе списание за тот же период |
-| Возврат ПБ | переход между статусами в `orders` происходит только 1 раз | повтор события не создаёт второе списание (FR-06) |
-| Форс-закрытие по долгу | `orders.status` + `orders.bought_out` | закрытие идемпотентно (FR-10) |
+| Создание оффера | частичный UNIQUE по `user_id` с условием `status = 'active'` | второй оффер не создаётся, ответ 409 ALREADY_HAS_ACTIVE_OFFER |
+| Потребление оффера | `UPDATE offers ... WHERE status='active' RETURNING` | оффер потребляется ровно один раз, второй запрос получает 409 OFFER_ALREADY_USED или 410 OFFER_EXPIRED |
+| Старт аренды | `orders.offer_id` UNIQUE | второй заказ по тому же офферу не может быть создан |
+| Отмена оффера | статус оффера | если оффер уже отменен или истек, эффекта нет |
+| Периодическое списание | UNIQUE(`order_id`,`period_key`) | вторая операция за тот же период не может быть создана |
+| Возврат ПБ | переход заказа из active в closed выполняется один раз | повтор события не создает второе списание / другую логику при возврате |
+| Форс-закрытие по долгу | `orders.status` | статус по заказу уже bought_out, а значит повторное закрытие не произойдет (т.к. оно базово идет по условию активного заказа) |
 
 ## 5. Реакция на отказы компонент
 
