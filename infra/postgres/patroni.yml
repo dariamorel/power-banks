@@ -1,0 +1,33 @@
+scope: rental
+etcd3:
+  host: postgres-coordinator:2379
+restapi:
+  listen: 0.0.0.0:8008
+bootstrap:
+  dcs:
+    ttl: 20
+    loop_wait: 2
+    retry_timeout: 5
+    synchronous_mode: true
+    synchronous_node_count: 1
+    postgresql:
+      use_pg_rewind: true
+      parameters:
+        wal_log_hints: 'on'
+        synchronous_commit: 'on'
+  initdb:
+    - data-checksums
+    - encoding: UTF8
+  post_bootstrap: 'psql -v ON_ERROR_STOP=1 -c "CREATE DATABASE rental"'
+postgresql:
+  listen: 0.0.0.0:5432
+  data_dir: /var/lib/postgresql/data
+  basebackup:
+    - checkpoint: fast
+  callbacks:
+    on_start: /bin/sh /etc/patroni/replication-role.sh
+    on_role_change: /bin/sh /etc/patroni/replication-role.sh
+  pg_hba:
+    - local all all trust
+    - host replication replicator all scram-sha-256
+    - host all all all scram-sha-256

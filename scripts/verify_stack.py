@@ -52,6 +52,7 @@ async def run(args):
             )
             output, _ = await proc.communicate()
             assert proc.returncode == 0, output.decode()
+            return output.decode().strip()
 
         async def stop(name):
             stopped.add(name)
@@ -403,12 +404,72 @@ async def run(args):
 
             await check("return survives backend outage", return_replay)
 
+            async def pg_value(node, sql):
+                return await compose(
+                    "exec", "-T", node, "psql", "-U", "rental", "-d", "rental", "-Atqc", sql
+                )
+
+            async def wait_pg(node, sql, expected):
+                deadline = time.monotonic() + 60
+                while time.monotonic() < deadline:
+                    try:
+                        if await pg_value(node, sql) == expected:
+                            return
+                    except AssertionError:
+                        pass  # PostgreSQL can briefly reject connections during recovery.
+                    await asyncio.sleep(0.5)
+                raise AssertionError(f"{node} did not reach {expected!r} for {sql}")
+
+            async def db_failover():
+                primary, replica = "postgres", "postgres-replica"
+                recovery = "SELECT pg_is_in_recovery()"
+                if await pg_value(primary, recovery) == "t":
+                    primary, replica = replica, primary
+                sync_peer = """SELECT application_name FROM pg_stat_replication
+                               WHERE state='streaming' AND sync_state='sync'
+                                 AND current_setting('synchronous_commit') = 'on'"""
+                await wait_pg(primary, sync_peer, replica)
+                user, _, value = await offer(station=station)
+                order = await activate(user, value)
+                before = await until(user, order, lambda o: o["paid_amount"] > 0)
+
+                stopped.add(primary)
+                await compose("kill", "-s", "SIGKILL", primary)
+                await wait_pg(replica, recovery, "f")
+                # Keep the old primary down through both the API read and the final write.
+                deadline = time.monotonic() + 30
+                while (await client.get(endpoint(8000, "/health"))).status_code != 200:
+                    assert time.monotonic() < deadline, "backend did not reconnect"
+                    await asyncio.sleep(0.25)
+                after = await info(user, order)
+                assert (
+                    after["status"] == "active" and after["powerbank_id"] == before["powerbank_id"]
+                )
+                assert after["paid_amount"] >= before["paid_amount"]
+                await until(user, order, lambda o: o["paid_amount"] > before["paid_amount"])
+                final = await finish(user, station, order)
+                assert final["status"] == "closed" and final["paid_amount"] > before["paid_amount"]
+
+                await start(primary)
+                await wait_pg(replica, sync_peer, primary)
+                return {
+                    "new_primary": replica,
+                    "rejoined_as_sync_replica": primary,
+                    "order_id": order["id"],
+                    "final_paid_kopecks": final["paid_amount"],
+                }
+
+            await check("active rental settles on the promoted synchronous replica", db_failover)
+
             async def db_outage():
-                await stop("postgres")
+                nodes = ("postgres", "postgres-replica")
+                stopped.update(nodes)
+                await compose("stop", *nodes)
                 response = await client.get(endpoint(8000, "/health"))
                 assert response.status_code == 503, response.text
-                await start("postgres")
-                for _ in range(100):
+                await compose("start", *nodes)
+                stopped.difference_update(nodes)
+                for _ in range(200):
                     response = await client.get(endpoint(8000, "/health"))
                     if response.status_code == 200:
                         return {"outage_status": 503, "recovery_status": 200}
@@ -485,6 +546,7 @@ if __name__ == "__main__":
             "delayed_callback",
             "broker_outage",
             "return_replay",
+            "db_failover",
             "db_outage",
             "buyout",
         ],

@@ -30,7 +30,7 @@ uv run --no-dev python scripts/stack.py ps
 В конце он восстанавливает конфиг и запускает остановленные сервисы.
 
 `--case` запускает только указанную проверку; флаг можно повторять. Без `--case`
-запускаются все 15 проверок. Отчёт скрипта — `reports/acceptance.json`.
+запускаются все 16 проверок. Отчёт скрипта — `reports/acceptance.json`.
 
 ## Функциональные требования: FR-01…FR-13
 
@@ -63,7 +63,7 @@ uv run --no-dev python scripts/stack.py ps
 | NFR-07 — минутный кэш config | Запрос к config выполняется на 0, 60, 120 секунде, не раньше; при отказе остаётся последнее значение, в том числе после рестарта. | `uv run pytest tests/test_requirements.py::test_config_refreshes_at_60_seconds_and_not_earlier -q`<br>`uv run pytest tests/test_sources.py::test_config_retains_last_valid_value_after_outage tests/test_rental.py::test_config_survives_backend_restart_during_source_outage -q` |
 | NFR-08 — LRU и TTL tariffs | Вытесняется давно не использованный ключ; default TTL=600 с, на границе просрочка даёт ошибку; смена TTL через config меняет границу. | `uv run pytest tests/test_sources.py::test_lru_evicts_least_recent_key -q`<br>`uv run pytest tests/test_requirements.py::test_tariff_expires_at_600_seconds_and_ttl_changes_through_config -q` |
 | NFR-09 — эмулятор X/Y | Реальные HTTP-запросы при X=10, Y=10; при ошибке или нарушении p95 эмулятор завершается с ненулевым кодом. | `uv run --no-dev --env-file .env python scripts/emulate.py --rps 10 --seconds 30 --views 10 --output reports/nfr-load.json`<br>`uv run pytest tests/test_emulator.py::test_emulator_exit_code_enforces_latency_targets -q` |
-| NFR-10 — тестирование надёжности | Весь набор бизнес-тестов и все 15 сценариев полного стенда, включая остановку сервисов и повторы. | `uv run pytest -q`<br>`uv run --no-dev --env-file .env python scripts/verify_stack.py` |
+| NFR-10 — тестирование надёжности | Бизнес-тесты и 16 сценариев полного стенда, включая переключение PostgreSQL и повторы. | `uv run pytest -q`<br>`uv run --no-dev --env-file .env python scripts/verify_stack.py` |
 | NFR-11 — логи и метрики | HTTP-счётчики растут для 200/401, записывается latency; лог результата платежа содержит ID и статус. Отдельно проверяется учёт 429. | `uv run pytest tests/test_requirements.py::test_monitoring_counts_requests_errors_latency_and_logs_payment_results -q`<br>`uv run --no-dev --env-file .env python scripts/verify_stack.py --case overload` |
 
 ## Расширение команды 8: каждый пункт ДЗ
@@ -126,7 +126,7 @@ uv run --no-dev python scripts/stack.py restart backend
 - **Уточнение FR-10**: R — неоплаченный долг текущей аренды. В RFC написано
   «задолженность пользователя»; агрегирование только по текущей аренде уточнено
   отдельно. Уже оплаченные суммы не учитываются в пороге выкупа.
-- Автоматический failover PostgreSQL из ADR не реализован и не считается проверенным.
+- `--case db_failover` проверяет синхронную репликацию и останавливает основную БД во время аренды. Очередное списание и возврат проходят на втором узле. `--case db_outage` проверяет ответ 503 при остановке обоих узлов.
 - Старые нагрузочные результаты не перезапускались ради этой таблицы:
   они приведены в [отчёте о тестировании](TESTING.md).
 

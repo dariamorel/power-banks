@@ -6,6 +6,21 @@ x-source: &source
     BACKEND_URL: http://backend:8000
   tmpfs:
     - /tmp
+x-postgres: &postgres-node
+  build: ./infra/postgres
+  environment: &postgres-env
+    PATRONI_SUPERUSER_USERNAME: rental
+    PATRONI_SUPERUSER_PASSWORD: ${POSTGRES_PASSWORD:-rental}
+    PATRONI_REPLICATION_USERNAME: replicator
+    PATRONI_REPLICATION_PASSWORD: ${POSTGRES_REPLICATION_PASSWORD:-local-replication-only}
+  depends_on:
+    postgres-coordinator:
+      condition: service_healthy
+  healthcheck:
+    test: [CMD, pg_isready, -U, rental, -d, rental]
+    interval: 2s
+    timeout: 3s
+    retries: 45
 services:
   backend:
     build: .
@@ -13,7 +28,7 @@ services:
     environment:
       SERVICE_TOKEN: ${SERVICE_TOKEN:-local-development-only}
       AUTH_SECRET: ${AUTH_SECRET:-local-demo-auth-secret}
-      DATABASE_URL: postgresql://rental:${POSTGRES_PASSWORD:-rental}@postgres:5432/rental
+      DATABASE_URL: postgresql://rental:${POSTGRES_PASSWORD:-rental}@postgres-router:5432/rental
       RABBIT_URL: amqp://rental:${RABBIT_PASSWORD:-rental}@rabbitmq:5672/
       STATIONS_URL: http://stations:8000
       TARIFFS_URL: http://tariffs:8000
@@ -28,7 +43,7 @@ services:
       timeout: 3s
       retries: 30
     depends_on:
-      postgres:
+      postgres-router:
         condition: service_healthy
       rabbitmq:
         condition: service_healthy
@@ -48,18 +63,41 @@ services:
       rabbitmq:
         condition: service_healthy
   postgres:
-    image: postgres:16-alpine
+    <<: *postgres-node
     environment:
-      POSTGRES_USER: rental
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-rental}
-      POSTGRES_DB: rental
-    ports: ['127.0.0.1:5432:5432']
+      <<: *postgres-env
+      PATRONI_NAME: postgres
+      PATRONI_POSTGRESQL_CONNECT_ADDRESS: postgres:5432
+      PATRONI_RESTAPI_CONNECT_ADDRESS: postgres:8008
     volumes: [postgres-data:/var/lib/postgresql/data]
+  postgres-replica:
+    <<: *postgres-node
+    environment:
+      <<: *postgres-env
+      PATRONI_NAME: postgres-replica
+      PGDATA: /var/lib/postgresql/data/pgdata
+      PATRONI_POSTGRESQL_DATA_DIR: /var/lib/postgresql/data/pgdata
+      PATRONI_POSTGRESQL_CONNECT_ADDRESS: postgres-replica:5432
+      PATRONI_RESTAPI_CONNECT_ADDRESS: postgres-replica:8008
+    volumes: [postgres-replica-data:/var/lib/postgresql/data]
+  postgres-coordinator:
+    image: quay.io/coreos/etcd:v3.5.21
+    command: [etcd, --data-dir=/etcd-data, --listen-client-urls=http://0.0.0.0:2379, --advertise-client-urls=http://postgres-coordinator:2379]
+    volumes: [postgres-coordinator-data:/etcd-data]
     healthcheck:
-      test: ['CMD-SHELL', 'pg_isready -U rental']
-      interval: 5s
+      test: [CMD, etcdctl, endpoint, health]
+      interval: 2s
       timeout: 3s
-      retries: 20
+      retries: 30
+  postgres-router:
+    build: ./infra/haproxy
+    ports: ['127.0.0.1:5432:5432']
+    depends_on: [postgres, postgres-replica]
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, 'http://127.0.0.1:8404/ready']
+      interval: 2s
+      timeout: 3s
+      retries: 30
   rabbitmq:
     image: rabbitmq:4-management-alpine
     environment:
@@ -106,6 +144,8 @@ services:
     ports: ['127.0.0.1:8104:8000']
 volumes:
   postgres-data:
+  postgres-replica-data:
+  postgres-coordinator-data:
   rabbit-data:
   stations-data:
   tariffs-data:
