@@ -114,12 +114,20 @@ class RentalService:
             return
         cost = order["total_amount"] - order["waived_amount"]
         paid = await self.net_paid(c, order["id"])
-        # A definitive failure can be cancelled; an unknown attempt must finish unchanged.
+        # The return replaces unpaid periodic debits with one charge for the remaining balance.
+        # If a debit may already have reached Payments, wait for its result first.
         await c.execute(
             """UPDATE charges SET status='cancelled',next_retry_at=NULL
-            WHERE order_id=$1 AND kind='final' AND status='failed' AND amount>$2""",
+            WHERE order_id=$1 AND kind='final' AND (
+                (status='failed' AND amount>$2)
+                OR ($3 AND period_key LIKE 'accrued:%' AND NOT post_return_retry AND (
+                    (status='failed' AND failure_category IN ('insufficient_funds','temporary'))
+                    OR (status='pending' AND dispatch_started_at IS NULL AND published_at IS NULL)
+                ))
+            )""",
             order["id"],
             max(0, cost - paid),
+            order["status"] == "closed" and order["debt_retry_count"] == 0,
         )
         charges = await c.fetch("SELECT * FROM charges WHERE order_id=$1", order["id"])
         open_money = any(

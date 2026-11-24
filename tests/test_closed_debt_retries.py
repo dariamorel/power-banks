@@ -1,5 +1,7 @@
 """Three hourly automatic retries per completed rental, followed by manual repayment."""
 
+from datetime import timedelta
+
 import pytest
 from conftest import MemoryDeliveryJobs
 from test_manual_debt_payment import closed_debt
@@ -27,6 +29,50 @@ async def due(service, order):
 async def used(service, order):
     async with service.pool.acquire() as c:
         return await c.fetchval("SELECT debt_retry_count FROM orders WHERE id=$1", order["id"])
+
+
+@pytest.mark.parametrize("period_result", ["refused", "callback_delayed", "unsent"])
+async def test_top_up_before_return_charges_the_full_remaining_balance_once(system, period_result):
+    service, jobs, _ = system
+    order = await active(service, jobs)
+    await age(service, order, 10)
+    await jobs.tick()
+    assert [cmd["amount"] for cmd in await deliver(service, jobs)] == [10]
+
+    with provider.state() as data:
+        data["balances"]["alice"] = 0
+    await age(service, order, 20)
+    await jobs.billing_tick()
+    if period_result != "unsent":
+        await jobs.dispatch_tick()
+        refusal = execute(jobs.messages.pop())
+        assert refusal["reason"] == "INSUFFICIENT_FUNDS"
+        if period_result == "refused":
+            await service.payment_result(refusal)
+
+    with provider.state() as data:
+        data["balances"]["alice"] = 20
+    returned_at = utcnow()
+    await service.pool.execute(
+        "UPDATE orders SET started_at=$2 WHERE id=$1",
+        order["id"],
+        returned_at - timedelta(seconds=30),
+    )
+    await service.returned("station", order["powerbank_id"], returned_at, order["id"])
+    await service.returned("station", order["powerbank_id"], returned_at, order["id"])
+    if period_result == "callback_delayed":
+        await jobs.dispatch_tick()
+        assert jobs.messages == []
+        await service.payment_result(refusal)
+
+    await jobs.dispatch_tick()
+    debits = await deliver(service, jobs)
+    assert [(cmd["command"], cmd["amount"]) for cmd in debits] == [("charge_payment", 20)]
+    await drain(service, jobs)
+    info = await service.info("alice", order["id"])
+    assert info["paid_amount"] == info["total_amount"] == 30
+    assert info["debt"] == 0 and info["payment_status"] == "settled"
+    assert await used(service, order) == 0
 
 
 @pytest.mark.parametrize("bought_out", [False, True], ids=["returned", "bought_out"])
@@ -208,3 +254,20 @@ async def test_a_retry_of_an_active_rental_does_not_count_after_the_return(syste
     await service.payment_result(execute(command))
     assert await used(service, order) == 0
     assert (await service.info("alice", order["id"]))["status"] == "closed"
+    await jobs.dispatch_tick()
+    (final,) = await deliver(service, jobs)
+    assert final["command"] == "charge_payment"
+    assert await used(service, order) == 0
+    for retry in range(1, 4):
+        next_retry = await service.pool.fetchval(
+            "SELECT next_debt_retry_at FROM orders WHERE id=$1", order["id"]
+        )
+        assert 3595 < (next_retry - utcnow()).total_seconds() <= 3600
+        await jobs.tick()
+        assert jobs.messages == []
+        await due(service, order)
+        await jobs.tick()
+        (repeated,) = await deliver(service, jobs)
+        assert repeated["amount"] == final["amount"]
+        assert await used(service, order) == retry
+    assert (await service.info("alice", order["id"]))["payment_status"] == "awaiting_manual_payment"

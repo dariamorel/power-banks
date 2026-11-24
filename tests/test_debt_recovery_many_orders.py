@@ -53,11 +53,16 @@ async def test_outage_then_recovery_pays_every_order_without_user_head_of_line_b
         commands = await deliver(service, jobs)
         assert any(command["command"] == "charge_payment" for command in commands)
         await close_at(order, 1300)
+        await jobs.dispatch_tick()
+        (final,) = await deliver(service, jobs)
+        assert final["command"] == "charge_payment" and final["amount"] == 1300
         info = await service.info(user, order["id"])
         assert info["status"] == "closed" and info["debt"] == 1300
         orders[user].append(info)
     async with service.pool.acquire() as connection:
-        refused = await connection.fetch("SELECT * FROM charges WHERE kind='final'")
+        refused = await connection.fetch(
+            "SELECT * FROM charges WHERE kind='final' AND period_key LIKE 'settlement:%'"
+        )
     assert len(refused) == 6
     assert all(row["status"] == "failed" for row in refused)
     assert all(row["failure_reason"] == "INSUFFICIENT_FUNDS" for row in refused)
