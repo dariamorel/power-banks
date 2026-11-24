@@ -1,0 +1,61 @@
+{
+  "date": "2026-11-24",
+  "change": "R is unpaid debt of the current rental; successful payments postpone buyout",
+  "base_commit": "264fa3efcbf1181427f797ae127778abb5427dec",
+  "mode": "native Python, real HTTP/AMQP, temporary PostgreSQL, isolated RabbitMQ vhost",
+  "python_tests": {
+    "passed": 99,
+    "seconds": 15.0
+  },
+  "ruff": "passed",
+  "normal": {
+    "arrival_rps": 10.0,
+    "arrival_seconds": 30,
+    "views_per_rental": 10,
+    "totals": {
+      "offer:201": 300,
+      "start:201": 300,
+      "status:200": 2477,
+      "view:200": 3000,
+      "return:200": 300,
+      "final:200": 2195,
+      "completed_rentals": 300
+    },
+    "errors": {},
+    "rental_failures": [],
+    "slo_violations": {}
+  },
+  "team8": {
+    "arrival_rps": 10.0,
+    "arrival_seconds": 10,
+    "views_per_rental": 10,
+    "totals": {
+      "offer:201": 101,
+      "start:201": 101,
+      "status:200": 1673,
+      "view:200": 1010,
+      "periodic_payment_verified": 101,
+      "debt_retry_verified": 1,
+      "return:200": 101,
+      "final:200": 3587,
+      "completed_rentals": 101
+    },
+    "errors": {},
+    "rental_failures": [],
+    "slo_violations": {}
+  },
+  "debt_buyout": {
+    "R": 200,
+    "regular_payments_keep_rental_active": true,
+    "paid_rental_total": 227,
+    "buyout_unpaid_debt": 200,
+    "manual_payment_after_buyout_settled": true
+  },
+  "passed": true,
+  "source_sha256": {
+    "src/rental/domain.py": "3dda4cdfda14ccf98e7fccc53659c2fbbc2b4ac6bda0343007999641017616e8",
+    "src/rental/service.py": "2814885f6408b0b294fbd45bf8d795403f10ba25b3ef222464fb40ff4066ec9d",
+    "src/rental/jobs.py": "4896578937cd2d5e9c576d6d54b6dbce090c97432376e7ec35e5689ff79caca8"
+  },
+  "scope": "Short native Python load runs with real HTTP/AMQP, temporary PostgreSQL, isolated vhost on existing RabbitMQ. Team 8 uses accelerated billing/recovery intervals. Not a long-duration capacity test."
+}

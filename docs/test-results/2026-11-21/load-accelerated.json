@@ -1,0 +1,196 @@
+{
+  "run_id": "2a0110ab-7818-4ebf-9972-80639111dd80",
+  "slo_violations": {},
+  "slo_limits_ms": {
+    "offer": 500,
+    "start": 500,
+    "status": 200,
+    "view": 200,
+    "final": 200,
+    "return": 500,
+    "issuance_total": 5000
+  },
+  "arrival_rps": 10.0,
+  "arrival_seconds": 10,
+  "views_per_rental": 10,
+  "elapsed_seconds": 16.09053591702832,
+  "observed_offer_arrival_rps": 9.893820059364366,
+  "requests_per_second": {
+    "0": {
+      "offer": 10,
+      "start": 10,
+      "status": 44,
+      "view": 5
+    },
+    "1": {
+      "status": 67,
+      "offer": 10,
+      "view": 35,
+      "start": 10
+    },
+    "2": {
+      "view": 69,
+      "offer": 10,
+      "start": 10,
+      "status": 63
+    },
+    "3": {
+      "status": 95,
+      "offer": 10,
+      "view": 79,
+      "start": 10,
+      "return": 4,
+      "final": 9
+    },
+    "4": {
+      "view": 81,
+      "final": 70,
+      "status": 122,
+      "offer": 10,
+      "return": 10,
+      "start": 9
+    },
+    "5": {
+      "status": 138,
+      "final": 152,
+      "view": 70,
+      "offer": 10,
+      "start": 11,
+      "return": 8
+    },
+    "6": {
+      "final": 165,
+      "return": 6,
+      "view": 69,
+      "offer": 10,
+      "status": 129,
+      "start": 9
+    },
+    "7": {
+      "final": 125,
+      "offer": 10,
+      "status": 111,
+      "view": 82,
+      "start": 11,
+      "return": 6
+    },
+    "8": {
+      "final": 160,
+      "view": 95,
+      "offer": 9,
+      "status": 142,
+      "start": 8,
+      "return": 8
+    },
+    "9": {
+      "offer": 10,
+      "status": 117,
+      "final": 118,
+      "view": 92,
+      "start": 10,
+      "return": 5
+    },
+    "10": {
+      "status": 82,
+      "final": 119,
+      "view": 90,
+      "offer": 1,
+      "start": 2,
+      "return": 12
+    },
+    "11": {
+      "final": 143,
+      "status": 31,
+      "view": 79,
+      "return": 8
+    },
+    "12": {
+      "return": 8,
+      "final": 181,
+      "view": 78,
+      "status": 7
+    },
+    "13": {
+      "final": 213,
+      "view": 58,
+      "status": 13,
+      "return": 13
+    },
+    "14": {
+      "final": 213,
+      "view": 18,
+      "status": 12,
+      "return": 12
+    },
+    "15": {
+      "final": 128
+    },
+    "16": {
+      "final": 4
+    }
+  },
+  "totals": {
+    "offer:201": 101,
+    "start:201": 101,
+    "status:200": 1194,
+    "view:200": 1010,
+    "periodic_payment_verified": 101,
+    "debt_retry_verified": 1,
+    "return:200": 101,
+    "final:200": 1806,
+    "completed_rentals": 101
+  },
+  "errors": {},
+  "rental_failures": [],
+  "latency_ms": {
+    "offer": {
+      "count": 101,
+      "p50": 29.128999973181635,
+      "p95": 190.3440419700928,
+      "p99": 252.33925000065938,
+      "max": 284.15612498065457
+    },
+    "start": {
+      "count": 101,
+      "p50": 26.310124958399683,
+      "p95": 103.05158299161121,
+      "p99": 164.25504203652963,
+      "max": 202.68170902272686
+    },
+    "status": {
+      "count": 1194,
+      "p50": 9.196709026582539,
+      "p95": 110.61074997996911,
+      "p99": 205.20558301359415,
+      "max": 335.709290986415
+    },
+    "issuance_total": {
+      "count": 101,
+      "p50": 1481.0590000124648,
+      "p95": 1946.2893339805305,
+      "p99": 1988.1059580366127,
+      "max": 2155.4752500378527
+    },
+    "view": {
+      "count": 1010,
+      "p50": 13.235541991889477,
+      "p95": 128.71970899868757,
+      "p99": 189.6681669750251,
+      "max": 360.6224170071073
+    },
+    "return": {
+      "count": 101,
+      "p50": 59.74208400584757,
+      "p95": 206.24395902268589,
+      "p99": 259.7194170230068,
+      "max": 274.9519170029089
+    },
+    "final": {
+      "count": 1806,
+      "p50": 13.155959022697061,
+      "p95": 113.27812494710088,
+      "p99": 217.66774996649474,
+      "max": 395.19879198633134
+    }
+  }
+}

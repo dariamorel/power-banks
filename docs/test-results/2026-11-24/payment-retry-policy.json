@@ -1,0 +1,168 @@
+{
+  "code_commit": "c9484119d592629042ecca54d0bb003fd5fa966d",
+  "code_worktree_dirty": true,
+  "mode": "native Python, real HTTP/AMQP, temporary PostgreSQL, isolated RabbitMQ vhost",
+  "normal": {
+    "arrival_rps": 10.0,
+    "arrival_seconds": 30,
+    "views_per_rental": 10,
+    "observed_offer_arrival_rps": 9.999630097005543,
+    "totals": {
+      "offer:201": 300,
+      "start:201": 300,
+      "status:200": 2513,
+      "view:200": 3000,
+      "return:200": 300,
+      "final:200": 2201,
+      "completed_rentals": 300
+    },
+    "errors": {},
+    "rental_failures": [],
+    "slo_violations": {},
+    "latency_ms": {
+      "offer": {
+        "count": 300,
+        "p50": 8.66670801769942,
+        "p95": 17.270499956794083,
+        "p99": 23.963166982866824,
+        "max": 31.643792055547237
+      },
+      "start": {
+        "count": 300,
+        "p50": 6.3281250186264515,
+        "p95": 11.689458042383194,
+        "p99": 19.17899993713945,
+        "max": 31.72920795623213
+      },
+      "status": {
+        "count": 2513,
+        "p50": 3.0189999379217625,
+        "p95": 8.382208994589746,
+        "p99": 15.972540946677327,
+        "max": 71.93412503693253
+      },
+      "issuance_total": {
+        "count": 300,
+        "p50": 746.499584056437,
+        "p95": 1050.6049999967217,
+        "p99": 1165.130416979082,
+        "max": 1337.6997919986024
+      },
+      "view": {
+        "count": 3000,
+        "p50": 3.4444580087438226,
+        "p95": 8.148749941028655,
+        "p99": 13.48304096609354,
+        "max": 47.84595803357661
+      },
+      "return": {
+        "count": 300,
+        "p50": 14.714541961438954,
+        "p95": 24.227040936239064,
+        "p99": 34.83191702980548,
+        "max": 39.107915945351124
+      },
+      "final": {
+        "count": 2201,
+        "p50": 3.3866249723359942,
+        "p95": 9.184209047816694,
+        "p99": 17.691750079393387,
+        "max": 50.29245791956782
+      }
+    }
+  },
+  "team8": {
+    "arrival_rps": 10.0,
+    "arrival_seconds": 10,
+    "views_per_rental": 10,
+    "observed_offer_arrival_rps": 9.975880854988441,
+    "totals": {
+      "offer:201": 101,
+      "start:201": 101,
+      "status:200": 1621,
+      "view:200": 1010,
+      "periodic_payment_verified": 101,
+      "debt_retry_verified": 1,
+      "return:200": 101,
+      "final:200": 3620,
+      "completed_rentals": 101
+    },
+    "errors": {},
+    "rental_failures": [],
+    "slo_violations": {},
+    "latency_ms": {
+      "offer": {
+        "count": 101,
+        "p50": 10.016457992605865,
+        "p95": 140.91608300805092,
+        "p99": 223.31283299718052,
+        "max": 356.0730000026524
+      },
+      "start": {
+        "count": 101,
+        "p50": 8.832666906528175,
+        "p95": 139.861874980852,
+        "p99": 213.57016696128994,
+        "max": 262.8602909389883
+      },
+      "status": {
+        "count": 1621,
+        "p50": 5.073542008176446,
+        "p95": 130.8300830423832,
+        "p99": 220.65033402759582,
+        "max": 366.9101659907028
+      },
+      "issuance_total": {
+        "count": 101,
+        "p50": 1628.778083017096,
+        "p95": 2456.1568750068545,
+        "p99": 2542.662209016271,
+        "max": 2615.358458016999
+      },
+      "view": {
+        "count": 1010,
+        "p50": 11.898291995748878,
+        "p95": 145.76450001914054,
+        "p99": 271.5820419834927,
+        "max": 425.1468749716878
+      },
+      "return": {
+        "count": 101,
+        "p50": 22.253999952226877,
+        "p95": 35.451791947707534,
+        "p99": 50.35354197025299,
+        "max": 82.99029199406505
+      },
+      "final": {
+        "count": 3620,
+        "p50": 5.869250046089292,
+        "p95": 138.72312498278916,
+        "p99": 239.3117919564247,
+        "max": 547.4425000138581
+      }
+    }
+  },
+  "final_database": {
+    "orders": 401,
+    "closed": 401,
+    "settled": 401,
+    "active": 0
+  },
+  "unpaid": 0,
+  "debt_buyout": {
+    "R": 200,
+    "regular_payments_keep_rental_active": true,
+    "paid_rental_total": 215,
+    "buyout_unpaid_debt": 200,
+    "manual_payment_after_buyout_settled": true
+  },
+  "passed": true,
+  "change": "Three hourly automatic retries per completed rental; shared Payments pause above 20% errors over 30 minutes, at least 10 outcomes",
+  "python_tests": {
+    "passed": 112,
+    "duration_seconds": 11.69,
+    "new_policy_tests": 13
+  },
+  "ruff": "passed",
+  "limitations": "Hourly retries and the 30-minute observation window are checked by controlled database deadlines in pytest; native load uses accelerated billing and a local service emulator."
+}
