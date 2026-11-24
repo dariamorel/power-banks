@@ -84,9 +84,11 @@ class MemoryDeliveryJobs(Jobs):
         self.messages = []
         self.offline = False
 
-    async def publish(self, payload):
+    async def prepare_publisher(self):
         if self.offline:
             raise ConnectionError("broker down")
+
+    async def publish(self, payload):
         self.messages.append(payload)
 
 

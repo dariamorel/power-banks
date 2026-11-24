@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import math
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from time import monotonic
@@ -22,12 +23,59 @@ DEFAULT_CONFIG = {
     "payments_error_window": 1800,
     "payments_error_min_samples": 10,
     "payments_error_threshold": 0.2,
-    "payments_requests_per_second": 50,
+    "payments_requests_per_second": 150,
     "reserve_wait": 2,
     "max_debt_R": 300000,
     "max_debt_for_new_order": 300000,
     "price_coeff_settings": {"last_banks_increase": 1.5, "low_stock_threshold": 2},
 }
+
+
+def validated_config(values):
+    merged = deepcopy(DEFAULT_CONFIG)
+    merged.update(values)
+    for name in (
+        "offer_ttl",
+        "tariff_ttl",
+        "billing_period",
+        "retry_interval",
+        "closed_debt_retry_interval",
+        "closed_debt_retry_limit",
+        "payments_error_window",
+        "payments_error_min_samples",
+        "payments_requests_per_second",
+        "reserve_wait",
+        "max_debt_R",
+        "max_debt_for_new_order",
+    ):
+        if (
+            type(merged[name]) not in (int, float)
+            or not math.isfinite(merged[name])
+            or merged[name] <= 0
+        ):
+            raise ValueError(f"invalid config {name}")
+    if type(merged["payments_requests_per_second"]) is not int:
+        raise ValueError("payments_requests_per_second must be integer")
+    for name in ("closed_debt_retry_limit", "payments_error_min_samples"):
+        if type(merged[name]) is not int:
+            raise ValueError(f"{name} must be integer")
+    if not 0 < merged["payments_error_threshold"] < 1:
+        raise ValueError("payments_error_threshold must be between zero and one")
+    if type(merged["max_debt_for_new_order"]) is not int:
+        raise ValueError("max_debt_for_new_order must be integer kopecks")
+    if type(merged["max_debt_R"]) is not int:
+        raise ValueError("max_debt_R must be integer kopecks")
+    coeff = merged["price_coeff_settings"]
+    if coeff is not None:
+        if not isinstance(coeff, dict):
+            raise ValueError("price_coeff_settings must be an object")
+        threshold = coeff.get("low_stock_threshold", 2)
+        factor = coeff.get("last_banks_increase", 1)
+        if type(threshold) is not int or threshold < 0:
+            raise ValueError("invalid low_stock_threshold")
+        if type(factor) not in (int, float) or not math.isfinite(factor) or factor < 1:
+            raise ValueError("invalid last_banks_increase")
+    return merged
 
 
 class SourceUnavailable(Exception):
@@ -49,8 +97,13 @@ class Sources:
     async def restore(self):
         if self.pool:
             async with self.pool.acquire() as c:
-                for row in await c.fetch("SELECT key,value FROM configs"):
-                    self._config[row["key"]] = json.loads(row["value"])
+                saved = await c.fetch("SELECT key,value FROM configs")
+                try:
+                    self._config = validated_config(
+                        {row["key"]: json.loads(row["value"]) for row in saved}
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    pass  # A snapshot written by an older release may already be invalid.
 
     async def request(self, service: str, method: str, path: str, **kwargs):
         try:
@@ -94,35 +147,7 @@ class Sources:
             if monotonic() - self._config_at >= 60:
                 try:
                     fetched = await self.request("config", "GET", "/configs")
-                    merged = deepcopy(DEFAULT_CONFIG)
-                    merged.update(fetched)
-                    for name in (
-                        "offer_ttl",
-                        "tariff_ttl",
-                        "billing_period",
-                        "retry_interval",
-                        "closed_debt_retry_interval",
-                        "closed_debt_retry_limit",
-                        "payments_error_window",
-                        "payments_error_min_samples",
-                        "payments_requests_per_second",
-                        "reserve_wait",
-                        "max_debt_R",
-                        "max_debt_for_new_order",
-                    ):
-                        if not isinstance(merged[name], (int, float)) or merged[name] <= 0:
-                            raise ValueError(f"invalid config {name}")
-                    if type(merged["payments_requests_per_second"]) is not int:
-                        raise ValueError("payments_requests_per_second must be integer")
-                    for name in ("closed_debt_retry_limit", "payments_error_min_samples"):
-                        if type(merged[name]) is not int:
-                            raise ValueError(f"{name} must be integer")
-                    if not 0 < merged["payments_error_threshold"] < 1:
-                        raise ValueError("payments_error_threshold must be between zero and one")
-                    if type(merged["max_debt_for_new_order"]) is not int:
-                        raise ValueError("max_debt_for_new_order must be integer kopecks")
-                    if type(merged["max_debt_R"]) is not int:
-                        raise ValueError("max_debt_R must be integer kopecks")
+                    merged = validated_config(fetched)
                     if self.pool:
                         await self.pool.executemany(
                             """INSERT INTO configs VALUES($1,$2::jsonb,now())
@@ -131,7 +156,7 @@ class Sources:
                             [(name, json.dumps(value)) for name, value in merged.items()],
                         )
                     self._config = merged
-                except (SourceUnavailable, ValueError, TypeError):
+                except (SourceUnavailable, ValueError, TypeError, OverflowError):
                     pass  # Config alone may use the last valid value, even after one minute.
                 self._config_at = monotonic()
             return deepcopy(self._config)

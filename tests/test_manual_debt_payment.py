@@ -28,7 +28,7 @@ async def closed_debt(system, user, amount, *, payment_result=True):
         started = utcnow() - timedelta(seconds=amount)
         await c.execute("UPDATE orders SET started_at=$2 WHERE id=$1", order["id"], started)
     await service.returned(
-        "return-station", info["powerbank_id"], started + timedelta(seconds=amount)
+        "return-station", info["powerbank_id"], started + timedelta(seconds=amount), info["id"]
     )
     await jobs.tick()
     if payment_result:

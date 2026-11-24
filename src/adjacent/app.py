@@ -19,7 +19,7 @@ import orjson
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
-from rental.sources import DEFAULT_CONFIG
+from rental.sources import DEFAULT_CONFIG, validated_config
 
 
 @asynccontextmanager
@@ -29,15 +29,13 @@ async def lifespan(app):
             try:
                 with state() as data:
                     events = [
-                        (bank, event["station_id"])
-                        for bank, event in data.get("returns", {}).items()
+                        order
+                        for order, event in station_returns(data).items()
                         if not event.get("delivered")
                     ]
-                for bank, station in events:
+                for order in events:
                     try:
-                        await asyncio.to_thread(
-                            return_bank, ReturnBank(station_id=station, powerbank_id=bank), TOKEN
-                        )
+                        await asyncio.to_thread(deliver_return, order)
                     except Exception:
                         pass  # The physical event remains durable for the next retry.
             except asyncio.CancelledError:
@@ -176,7 +174,10 @@ def update_configs(body: dict, x_service_token: str = Header(default="")):
     authorize(x_service_token)
     require("config")
     with state() as data:
-        data["settings"].update(body)
+        try:
+            data["settings"] = validated_config(data["settings"] | body)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise HTTPException(422, str(exc)) from exc
         return deepcopy(data["settings"])
 
 
@@ -268,8 +269,9 @@ def eject(body: Eject, x_service_token: str = Header(default="")):
             "issued_at": datetime.now(timezone.utc).isoformat() if slot else None,
         }
         if slot:
+            station_returns(data)
             slot["empty"] = True
-            data.setdefault("returns", {}).pop(slot["powerbank_id"], None)
+            data["bank_orders"][slot["powerbank_id"]] = body.operation_id
         data["operations"][body.operation_id] = result
         return deepcopy(result)
 
@@ -295,43 +297,71 @@ def return_bank(body: ReturnBank, x_service_token: str = Header(default="")):
     authorize(x_service_token)
     require("stations")
     with state() as data:
-        known = next(
-            (
-                s
-                for slots in data["stations"].values()
-                for s in slots
-                if s.get("powerbank_id") == body.powerbank_id
-            ),
-            None,
-        )
-        if not known:
-            raise HTTPException(404, "POWERBANK_NOT_FOUND")
-        event = data.setdefault("returns", {}).setdefault(
-            body.powerbank_id,
+        events = station_returns(data)
+        order_id = data["bank_orders"].get(body.powerbank_id)
+        if not order_id:
+            raise HTTPException(404, "POWERBANK_NOT_ISSUED")
+        events.setdefault(
+            order_id,
             {
                 "returned_at": datetime.now(timezone.utc).isoformat(),
                 "station_id": body.station_id,
+                "powerbank_id": body.powerbank_id,
             },
         )
-        if event.get("delivered"):
-            return event["result"]
-        event = deepcopy(event)
+    return deliver_return(order_id)
+
+
+def station_returns(data):
+    """Upgrade the station journal using its durable ejection records."""
+    if "returns_by_order" not in data:
+        events = {}
+        bank_orders = {}
+        issued = sorted(
+            (op for op in data["operations"].values() if op.get("issued_at")),
+            key=lambda op: op["issued_at"],
+        )
+        for op in issued:
+            bank = op["powerbank_id"]
+            order = op["operation_id"]
+            bank_orders[bank] = order
+            event = data.get("returns", {}).get(bank)
+            if event and op["issued_at"] <= event["returned_at"]:
+                events[bank] = (order, dict(event, powerbank_id=bank))
+        data["bank_orders"] = bank_orders
+        data["returns_by_order"] = dict(events.values())
+        data.pop("returns", None)
+    return data["returns_by_order"]
+
+
+def deliver_return(order_id):
+    with state() as data:
+        event = deepcopy(station_returns(data)[order_id])
+    if event.get("delivered"):
+        return event["result"]
+    bank = event["powerbank_id"]
     response = app.state.return_client.post(
         os.getenv("BACKEND_URL", "http://localhost:8000")
         + f"/v1/stations/{event['station_id']}/returns",
-        json={"powerbank_id": body.powerbank_id, "returned_at": event["returned_at"]},
+        json={"order_id": order_id, "powerbank_id": bank, "returned_at": event["returned_at"]},
         headers={"X-Service-Token": TOKEN},
         timeout=3,
     )
     if response.status_code != 200:
         raise HTTPException(503, "RETURN_CALLBACK_DEFERRED")
+    result = response.json()
+    if result.get("order_id") != order_id or result.get("status") not in ("closed", "bought_out"):
+        raise HTTPException(503, "RETURN_CALLBACK_DEFERRED")
     with state() as data:
-        if data["returns"][body.powerbank_id].get("delivered"):
-            return data["returns"][body.powerbank_id]["result"]
-        data["returns"][body.powerbank_id].update(delivered=True, result=response.json())
+        saved = station_returns(data)[order_id]
+        if saved.get("delivered"):
+            return saved["result"]
+        saved.update(delivered=True, result=result)
+        if data["bank_orders"].get(bank) != order_id:
+            return result
         for slots in data["stations"].values():
             for slot in slots:
-                if slot.get("powerbank_id") == body.powerbank_id:
+                if slot.get("powerbank_id") == bank:
                     slot["powerbank_id"] = None
                     slot["empty"] = True
         target = get_station(data, event["station_id"])
@@ -345,10 +375,10 @@ def return_bank(body: ReturnBank, x_service_token: str = Header(default="")):
             target.append(slot)
         slot.update(
             empty=False,
-            charge=0 if response.json().get("status") == "bought_out" else 100,
-            powerbank_id=body.powerbank_id,
+            charge=0 if result["status"] == "bought_out" else 100,
+            powerbank_id=bank,
         )
-    return response.json()
+    return result
 
 
 class StationTariff(BaseModel):

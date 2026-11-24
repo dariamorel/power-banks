@@ -192,7 +192,7 @@ async def test_a_retry_of_an_active_rental_does_not_count_after_the_return(syste
     await make_billing_due(service)
     await jobs.tick()
     command = jobs.messages.pop()
-    await service.returned("return-station", order["powerbank_id"], utcnow())
+    await service.returned("return-station", order["powerbank_id"], utcnow(), order["id"])
     await service.payment_result(execute(command))
     assert await used(service, order) == 0
     assert (await service.info("alice", order["id"]))["status"] == "closed"

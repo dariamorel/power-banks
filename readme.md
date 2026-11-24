@@ -48,7 +48,7 @@ uv run --no-dev --env-file .env python scripts/issue_token.py alice
 В запросах передавать заголовок `Authorization: Bearer <токен>`.
 Начало возвращает заказ в `starting`, после выдачи он становится `active`.
 
-Stations отправит backend время физического возврата. Заказ закроется немедленно,
+Stations отправит backend ID заказа, ID пауэрбанка и время физического возврата. Заказ закроется немедленно,
 финальный платёж и освобождение залога выполнятся отдельно.
 Итог: `GET /v1/orders/{orderId}`; `payment_status=settled` означает завершённые расчёты.
 Чужие офферы и заказы недоступны по токену другого пользователя.
@@ -104,7 +104,7 @@ Backend отправляет в Payments уже выставленные нео�
   обращений хранятся в PostgreSQL, поэтому несколько backend не создают несколько
   независимых потоков проверок. Во время паузы — один `GET /health` за `retry_interval`.
   После восстановления один запрос/команда в секунду в течение одного интервала,
-  затем обычный лимит `payments_requests_per_second` (50 по умолчанию, на весь backend).
+  затем обычный лимит `payments_requests_per_second` (150 по умолчанию, на весь backend).
 - `INSUFFICIENT_FUNDS` сохраняет долг, при активной аренде ждёт следующего
   `billing_period` и не включает общую паузу.
   `TEMPORARY_ERROR`, `PROCESSING_ERROR`, `PAYMENT_PROVIDER_UNAVAILABLE` допускают повтор.

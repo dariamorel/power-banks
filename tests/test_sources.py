@@ -115,3 +115,53 @@ async def test_background_refresh_updates_cached_tariff_without_an_offer(system,
         == saved
     )
     assert saved["price_per_hour"] == 5000
+
+
+async def test_slow_refresh_leaves_other_fresh_tariffs_available():
+    cache = FreshLRU(2)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def fast():
+        return 100
+
+    async def slow():
+        started.set()
+        await release.wait()
+        return 200
+
+    await cache.get("a", 60, fast)
+    loading = asyncio.create_task(cache.get("b", 60, slow))
+    await started.wait()
+    try:
+        assert await asyncio.wait_for(cache.get("a", 60, fast), timeout=0.2) == 100
+    finally:
+        release.set()
+        assert await loading == 200
+
+
+@pytest.mark.parametrize(
+    "invalid", ["maintenance", {"low_stock_threshold": -1}, {"last_banks_increase": "oops"}]
+)
+async def test_bad_pricing_never_overwrites_saved_config(system, invalid):
+    svc, _, world = system
+    source = svc.sources
+    world.config["price_coeff_settings"]["last_banks_increase"] = 3
+    good = await source.config()
+    world.config["price_coeff_settings"] = invalid
+    source._config_at = float("-inf")
+    assert await source.config() == good
+    world.offline.add("config")
+    restored = Sources(source.settings, source.client, source.pool)
+    await restored.restore()
+    assert await restored.config() == good
+
+
+async def test_only_expired_request_keys_are_removed(system):
+    svc, jobs, _ = system
+    await svc.create_offer("user-a", "station", "old")
+    good = await svc.create_offer("user-b", "station", "fresh")
+    await svc.pool.execute("UPDATE idempotency_keys SET expires_at=now() WHERE key='old'")
+    await jobs.expire_request_keys()
+    assert await svc.pool.fetchval("SELECT count(*) FROM offers") == 2
+    assert await svc.pool.fetchval("SELECT count(*) FROM idempotency_keys") == 1
+    assert await svc.create_offer("user-b", "station", "fresh") == good

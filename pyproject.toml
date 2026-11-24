@@ -10,6 +10,8 @@ dependencies = [
     "httpx>=0.28,<1",
     "prometheus-client>=0.21,<1",
     "orjson>=3.10,<4",
+    "httptools>=0.6,<1",
+    "uvloop>=0.21,<1 ; sys_platform != 'win32'",
 ]
 [dependency-groups]
 dev = [

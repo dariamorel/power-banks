@@ -4,6 +4,7 @@ import asyncio
 from collections import OrderedDict
 from time import monotonic
 from typing import Awaitable, Callable, Generic, TypeVar
+from weakref import WeakValueDictionary
 
 T = TypeVar("T")
 
@@ -14,11 +15,14 @@ class FreshLRU(Generic[T]):
             raise ValueError("capacity must be positive")
         self.capacity, self.clock = capacity, clock
         self.items: OrderedDict[str, tuple[float, T]] = OrderedDict()
-        self.lock = asyncio.Lock()
+        self.locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     async def get(self, key: str, ttl: float, fetch: Callable[[], Awaitable[T]]) -> T:
-        # A single lock also bounds metadata when callers use arbitrary tariff IDs.
-        async with self.lock:
+        item = self.items.get(key)
+        if item is not None and self.clock() - item[0] < ttl:
+            self.items.move_to_end(key)
+            return item[1]
+        async with self.locks.setdefault(key, asyncio.Lock()):
             item = self.items.get(key)
             if item is not None and self.clock() - item[0] < ttl:
                 self.items.move_to_end(key)
@@ -31,7 +35,8 @@ class FreshLRU(Generic[T]):
             return value
 
     async def refresh(self, key: str, fetch: Callable[[str], Awaitable[T]]) -> None:
-        async with self.lock:
+        async with self.locks.setdefault(key, asyncio.Lock()):
             if key in self.items:
                 value = await fetch(key)
-                self.items[key] = (self.clock(), value)
+                if key in self.items:
+                    self.items[key] = (self.clock(), value)

@@ -71,10 +71,35 @@ class RentalService:
             user,
         )
 
+    async def assess_cost(self, c, order, until, paid):
+        """First threshold crossing in payment execution order, up to an actual return or now."""
+        deadline = debt_limit_at(order, 0)
+        active = dict(order, status="active", finished_at=None)
+        if deadline is None or until < deadline:
+            return accrued(active, until, paid), debt_limit_at(order, paid), False
+        payments = await c.fetch(
+            """SELECT amount, status, COALESCE(processed_at,dispatch_started_at,published_at,
+                       created_at) AS occurred_at
+               FROM charges WHERE order_id=$1 AND kind='final' AND
+                 (status='succeeded' OR (status='pending' AND dispatch_started_at IS NOT NULL))
+               ORDER BY occurred_at,id""",
+            order["id"],
+        )
+        paid_before = 0
+        for payment in payments:
+            if payment["occurred_at"] > until or payment["occurred_at"] >= deadline:
+                break
+            if payment["status"] == "pending":
+                if deadline <= until:
+                    return accrued(active, until, paid), None, True
+                break
+            paid_before += payment["amount"]
+            deadline = debt_limit_at(order, paid_before)
+        return accrued(active, until, paid_before), deadline, False
+
     async def record_accrual(self, c, order, now, cfg, paid):
-        """The caller holds the order lock while updating cost and checking for buyout."""
-        amount = accrued(order, now, paid)
-        deadline = debt_limit_at(order, paid)
+        """Caller holds the order lock. An unknown earlier debit may postpone buyout."""
+        amount, deadline, _ = await self.assess_cost(c, order, now, paid)
         if deadline is not None and deadline <= now:
             updated = await c.fetchrow(
                 """UPDATE orders SET status='bought_out',bought_out=true,
@@ -98,7 +123,11 @@ class RentalService:
         return dict(updated)
 
     async def reconcile_closed(self, c, order):
-        if order["status"] not in ("closed", "bought_out", "failed"):
+        if order["return_awaits_payment"] or order["status"] not in (
+            "closed",
+            "bought_out",
+            "failed",
+        ):
             return
         cost = order["total_amount"]
         paid = await self.net_paid(c, order["id"])
@@ -374,7 +403,7 @@ class RentalService:
             for order in orders:
                 await c.execute(
                     """UPDATE charges SET status='pending',attempts=attempts+1,
-                    published_at=NULL,next_retry_at=NULL,next_check_at=NULL,post_return_retry=false
+                    published_at=NULL,dispatch_started_at=NULL,processed_at=NULL,next_retry_at=NULL,next_check_at=NULL,post_return_retry=false
                     WHERE order_id=$1 AND kind='final' AND status='failed'
                     AND failure_category IN ('insufficient_funds','temporary')""",
                     order["id"],
@@ -416,56 +445,60 @@ class RentalService:
             )
             return result
 
-    async def returned(self, station_id, powerbank_id, returned_at):
+    async def returned(self, station_id, powerbank_id, returned_at, order_id):
         if returned_at > utcnow() + timedelta(seconds=5):
             raise Problem(400, "INVALID_RETURN_TIME")
         config = await self.sources.config()
         async with self.pool.acquire() as c, c.transaction():
-            order = await c.fetchrow(
-                """SELECT * FROM orders WHERE powerbank_id=$1
-                AND started_at<=$2 AND status IN ('active','closed','bought_out')
-                ORDER BY started_at DESC LIMIT 1 FOR UPDATE""",
-                powerbank_id,
-                returned_at,
-            )
-            if not order:
+            order = await c.fetchrow("SELECT * FROM orders WHERE id=$1 FOR UPDATE", order_id)
+            if order and order["status"] == "starting":
+                raise Problem(409, "ISSUANCE_NOT_CONFIRMED")
+            if not order or order["powerbank_id"] != powerbank_id:
                 raise Problem(404, "POWERBANK_NOT_FOUND")
-            if order["status"] == "closed" and returned_at >= order["finished_at"]:
-                return {"order_id": order["id"], "status": "closed"}
-            if order["status"] == "bought_out" and returned_at >= order["finished_at"]:
-                return {"order_id": order["id"], "status": "bought_out"}
-            paid = await self.net_paid(c, order["id"])
-            amount = accrued(
-                dict(order) | {"status": "active", "finished_at": returned_at},
-                returned_at,
-                paid,
-            )
-            status = "bought_out" if amount - paid >= order["buyout_limit"] else "closed"
-            deadline = debt_limit_at(order, paid)
-            finished = deadline if status == "bought_out" else returned_at
-            updated = await c.fetchrow(
-                """UPDATE orders SET status=$2,finished_at=$3,finish_station_id=$4,
-                accrued_amount=$5,total_amount=$5,next_charge_at=NULL,bought_out=$6,
-                buyout_at=$7,next_debt_retry_at=COALESCE(next_debt_retry_at,$8),
-                settled_at=NULL,updated_at=now() WHERE id=$1 RETURNING *""",
-                order["id"],
-                status,
-                finished,
-                station_id,
-                amount,
-                status == "bought_out",
-                deadline,
-                utcnow() + timedelta(seconds=config["closed_debt_retry_interval"]),
-            )
-            await c.execute(
-                "UPDATE powerbanks SET status=$2,station_id=$3,updated_at=now() WHERE id=$1",
-                powerbank_id,
-                "sold" if status == "bought_out" else "in_station",
-                station_id,
-            )
-            await self.reconcile_closed(c, dict(updated))
+            if returned_at < order["started_at"]:
+                raise Problem(400, "INVALID_RETURN_TIME")
+            if order["return_awaits_payment"]:
+                returned_at = order["finished_at"]
+                station_id = order["finish_station_id"]
+            elif order["finish_station_id"] is not None or (
+                order["finished_at"] and returned_at >= order["finished_at"]
+            ):
+                return {"order_id": order["id"], "status": order["status"]}
+            order = await self.finish_return(c, order, station_id, returned_at, config)
+            await self.reconcile_closed(c, order)
             await self.update_debt(c, order["user_id"])
-            return {"order_id": order["id"], "status": status}
+        if order["return_awaits_payment"]:
+            raise Problem(409, "RETURN_AWAITS_PAYMENT_RESULT")
+        return {"order_id": order["id"], "status": order["status"]}
+
+    async def finish_return(self, c, order, station_id, returned_at, config):
+        paid = await self.net_paid(c, order["id"])
+        amount, deadline, waiting = await self.assess_cost(c, order, returned_at, paid)
+        sold = deadline is not None and deadline <= returned_at
+        status = "bought_out" if sold else "closed"
+        finished = deadline if sold else returned_at
+        updated = await c.fetchrow(
+            """UPDATE orders SET status=$2,finished_at=$3,finish_station_id=$4,
+            accrued_amount=$5,total_amount=$5,next_charge_at=NULL,bought_out=$6,
+            buyout_at=$7,next_debt_retry_at=COALESCE(next_debt_retry_at,$8),
+            return_awaits_payment=$9,settled_at=NULL,updated_at=now() WHERE id=$1 RETURNING *""",
+            order["id"],
+            status,
+            finished,
+            station_id,
+            amount,
+            status == "bought_out",
+            deadline,
+            utcnow() + timedelta(seconds=config["closed_debt_retry_interval"]),
+            waiting,
+        )
+        await c.execute(
+            "UPDATE powerbanks SET status=$2,station_id=$3,updated_at=now() WHERE id=$1",
+            order["powerbank_id"],
+            "sold" if status == "bought_out" else "in_station",
+            station_id,
+        )
+        return dict(updated)
 
     async def payment_result(self, result, *, availability_recorded=False):
         config = await self.sources.config()
@@ -484,15 +517,13 @@ class RentalService:
             if charge["attempts"] != attempt or charge["status"] != "pending":
                 return {"accepted": True}
             now = utcnow()
-            if (
-                order["status"] == "active"
-                and charge["kind"] == "final"
-                and result["status"] == "succeeded"
-            ):
-                paid = await self.net_paid(c, order_id)
-                deadline = debt_limit_at(order, paid)
-                if deadline is not None and deadline <= now:
-                    order = await self.record_accrual(c, order, now, config, paid)
+            processed_at = result.get("processed_at")
+            if isinstance(processed_at, str):
+                processed_at = datetime.fromisoformat(processed_at)
+            # Pre-upgrade results have no provider timestamp. Use earliest possible send time.
+            processed_at = (
+                processed_at or charge["dispatch_started_at"] or charge["published_at"] or now
+            )
             failed = result["status"] == "failed"
             reason = (result.get("reason") or "UNCLASSIFIED_FAILURE") if failed else None
             category = failure_category(reason) if failed else None
@@ -533,13 +564,14 @@ class RentalService:
                 )
             await c.execute(
                 """UPDATE charges SET status=$2,next_retry_at=$3,hold_id=COALESCE($4,hold_id),
-                failure_reason=$5,failure_category=$6,post_return_retry=false WHERE id=$1""",
+                failure_reason=$5,failure_category=$6,processed_at=$7,post_return_retry=false WHERE id=$1""",
                 charge_id,
                 result["status"],
                 retry,
                 result.get("hold_id"),
                 reason,
                 category,
+                processed_at,
             )
             if (
                 charge["kind"] == "hold"
@@ -554,6 +586,10 @@ class RentalService:
             if order["status"] == "active":
                 paid = await self.net_paid(c, order_id)
                 order = await self.record_accrual(c, order, now, config, paid)
+            elif order["return_awaits_payment"]:
+                order = await self.finish_return(
+                    c, order, order["finish_station_id"], order["finished_at"], config
+                )
             await self.reconcile_closed(c, order)
             await self.update_debt(c, order["user_id"])
         if not availability_recorded:

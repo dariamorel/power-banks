@@ -32,14 +32,18 @@ def test_one_return_cannot_delete_another_undelivered_return(tmp_path, monkeypat
             stations.ReturnBank(station_id="one", powerbank_id="one-pb-20"), stations.TOKEN
         )
     monkeypatch.setattr(
-        httpx, "post", lambda *a, **kw: httpx.Response(200, json={"status": "closed"})
+        httpx,
+        "post",
+        lambda *a, **kw: httpx.Response(
+            200, json={"status": "closed", "order_id": kw["json"]["order_id"]}
+        ),
     )
     stations.return_bank(
         stations.ReturnBank(station_id="one", powerbank_id="one-pb-1"), stations.TOKEN
     )
     with stations.state() as data:
-        assert "one-pb-20" in data["returns"]
-        assert not data["returns"]["one-pb-20"].get("delivered")
+        assert "o-19" in data["returns_by_order"]
+        assert not data["returns_by_order"]["o-19"].get("delivered")
 
 
 @pytest.mark.parametrize("callback_lost", [False, True])
@@ -56,7 +60,7 @@ async def test_late_return_refunds_actual_overpayment_idempotently(system, callb
     else:
         await deliver(s, j)
     physical = start + timedelta(seconds=10)
-    await s.returned("station", order["powerbank_id"], physical)
+    await s.returned("station", order["powerbank_id"], physical, order["id"])
     if callback_lost:
         await s.payment_result(result)
     await drain(s, j)
@@ -64,7 +68,7 @@ async def test_late_return_refunds_actual_overpayment_idempotently(system, callb
     assert final["accrued_amount"] == 10
     assert final["paid_amount"] == 10
     assert final["payment_status"] == "settled"
-    await s.returned("station", order["powerbank_id"], physical)
+    await s.returned("station", order["powerbank_id"], physical, order["id"])
     await drain(s, j)
     with stations.state() as data:
         assert data["balances"]["alice"] == 1000000 - 10
@@ -84,7 +88,7 @@ async def test_late_return_cancels_only_definitively_failed_excess(system):
         start = await c.fetchval("SELECT started_at FROM orders WHERE id=$1", order["id"])
     await j.tick()
     await deliver(s, j)
-    await s.returned("station", order["powerbank_id"], start + timedelta(seconds=10))
+    await s.returned("station", order["powerbank_id"], start + timedelta(seconds=10), order["id"])
     with stations.state() as data:
         data["balances"]["alice"] = 1000
     await drain(s, j)
@@ -112,7 +116,7 @@ async def test_return_before_buyout_reverses_late_buyout_and_refunds(system):
         start = await c.fetchval("SELECT started_at FROM orders WHERE id=$1", order["id"])
     await drain(s, j)
     assert (await s.info("alice", order["id"]))["status"] == "bought_out"
-    await s.returned("station", order["powerbank_id"], start + timedelta(seconds=2))
+    await s.returned("station", order["powerbank_id"], start + timedelta(seconds=2), order["id"])
     await drain(s, j)
     final = await s.info("alice", order["id"])
     assert final["status"] == "closed"
@@ -195,7 +199,7 @@ async def test_compensation_retry_after_provider_outage(system, monkeypatch):
         start = await c.fetchval("SELECT started_at FROM orders WHERE id=$1", order["id"])
     await j.tick()
     await deliver(s, j)
-    await s.returned("station", order["powerbank_id"], start + timedelta(seconds=10))
+    await s.returned("station", order["powerbank_id"], start + timedelta(seconds=10), order["id"])
     j.offline = True
     await j.tick()
     assert (await s.info("alice", order["id"]))["payment_status"] == "pending"
@@ -222,3 +226,85 @@ async def test_broker_backoff_deadline_does_not_slide_on_every_tick(system, monk
     now[0] = 102.1
     await j.dispatch_tick()
     assert len(j.messages) == 1
+
+
+async def test_early_return_retries_for_its_actual_order(system, monkeypatch):
+    from rental.app import app
+
+    svc, jobs, _ = system
+    monkeypatch.setattr(app.state, "service", svc, raising=False)
+    loop = asyncio.get_running_loop()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as client:
+
+        class ReturnClient:
+            def post(self, url, **kwargs):
+                return asyncio.run_coroutine_threadsafe(client.post(url, **kwargs), loop).result(
+                    timeout=3
+                )
+
+        monkeypatch.setattr(stations.app.state, "return_client", ReturnClient(), raising=False)
+        source = svc.sources.request
+        lose_response = False
+
+        async def request(role, method, path, **kwargs):
+            if role == "stations" and path == "/eject-powerbank":
+                result = stations.eject(stations.Eject(**kwargs["json"]), stations.TOKEN)
+                if lose_response:
+                    raise SourceUnavailable("stations")
+                return result
+            if role == "stations" and path.startswith("/ejections/"):
+                return stations.operation(path.split("/")[-1], stations.TOKEN)
+            return await source(role, method, path, **kwargs)
+
+        monkeypatch.setattr(svc.sources, "request", request)
+        first = await active(svc, jobs)
+        bank = first["powerbank_id"]
+        physical = stations.ReturnBank(station_id="station", powerbank_id=bank)
+        await asyncio.to_thread(stations.return_bank, physical, stations.TOKEN)
+        second = await accepted(svc, "bob")
+        await jobs.dispatch_tick()
+        await deliver(svc, jobs)
+        lose_response = True
+        await jobs.issue_tick()
+        assert stations.operation(str(second["id"]), stations.TOKEN)["powerbank_id"] == bank
+        with pytest.raises(HTTPException):
+            await asyncio.to_thread(stations.return_bank, physical, stations.TOKEN)
+        with stations.state() as data:
+            assert not data["returns_by_order"][str(second["id"])].get("delivered")
+        await svc.pool.execute("UPDATE orders SET issue_check_at=now() WHERE id=$1", second["id"])
+        await jobs.issue_tick()
+        receipt = await asyncio.to_thread(stations.deliver_return, str(second["id"]))
+        assert receipt == {"order_id": str(second["id"]), "status": "closed"}
+        assert (await svc.info("bob", second["id"]))["status"] == "closed"
+
+
+def test_old_ack_cannot_consume_the_next_return(tmp_path, monkeypatch):
+    monkeypatch.setattr(stations, "STATE", tmp_path / "state.json")
+    monkeypatch.setattr(stations, "ROLE", "stations")
+
+    def issue(order):
+        return stations.eject(stations.Eject(station_id="one", operation_id=order), stations.TOKEN)
+
+    bank = issue("first")["powerbank_id"]
+    physical = stations.ReturnBank(station_id="one", powerbank_id=bank)
+    first_delivery = True
+
+    class Client:
+        def post(self, url, json, **kwargs):
+            nonlocal first_delivery
+            order = json["order_id"]
+            if order == "second":
+                return httpx.Response(503)
+            if first_delivery:
+                first_delivery = False
+                stations.deliver_return("first")
+                assert issue("second")["powerbank_id"] == bank
+                with pytest.raises(HTTPException):
+                    stations.return_bank(physical, stations.TOKEN)
+            return httpx.Response(200, json={"order_id": order, "status": "closed"})
+
+    monkeypatch.setattr(stations.app.state, "return_client", Client(), raising=False)
+    stations.return_bank(physical, stations.TOKEN)
+    with stations.state() as data:
+        assert data["returns_by_order"]["first"]["delivered"]
+        assert not data["returns_by_order"]["second"].get("delivered")

@@ -38,7 +38,10 @@ async def test_outage_then_recovery_pays_every_order_without_user_head_of_line_b
                 "SELECT started_at FROM orders WHERE id=$1", order["id"]
             )
         return await service.returned(
-            "return-station", order["powerbank_id"], started + timedelta(seconds=seconds)
+            "return-station",
+            order["powerbank_id"],
+            started + timedelta(seconds=seconds),
+            order["id"],
         )
 
     # One closed order per user has a confirmed INSUFFICIENT_FUNDS refusal.

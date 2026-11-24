@@ -81,8 +81,8 @@ async def test_return_final_settlement_and_duplicate_callbacks(system):
     order = await active(s, j)
     await age(s, order)
     now = utcnow()
-    await s.returned("return-station", order["powerbank_id"], now)
-    await s.returned("return-station", order["powerbank_id"], now)
+    await s.returned("return-station", order["powerbank_id"], now, order["id"])
+    await s.returned("return-station", order["powerbank_id"], now, order["id"])
     await j.tick()
     messages = await deliver(s, j)
     for cmd in messages:
@@ -187,7 +187,7 @@ async def test_missing_callback_is_reconciled_via_get_with_same_attempt(system):
 async def test_repeat_rental_after_return_is_allowed(system):
     s, j, w = system
     first = await active(s, j)
-    await s.returned("station", first["powerbank_id"], utcnow())
+    await s.returned("station", first["powerbank_id"], utcnow(), first["id"])
     offer = await s.create_offer("alice", "station", "second-key")
     second = await s.start("alice", UUID(offer["id"]))
     assert second["id"] != first["id"]
@@ -264,7 +264,7 @@ async def test_failed_late_deposit_is_not_debt_and_does_not_block_settlement(sys
     await s.payment_result({"operation_id": command["operation_id"], "status": "failed"})
     info = await s.info("alice", order["id"])
     assert info["status"] == "active"
-    await s.returned("station", info["powerbank_id"], utcnow())
+    await s.returned("station", info["powerbank_id"], utcnow(), info["id"])
     await j.tick()
     await deliver(s, j)
     final = await s.info("alice", order["id"])
@@ -300,3 +300,27 @@ async def test_config_survives_backend_restart_during_source_outage(system):
     after = Sources(Settings(), s.sources.client, s.pool)
     await after.restore()
     assert (await after.config())["offer_ttl"] == 41
+
+
+async def test_public_station_distinguishes_missing_from_unavailable(system, monkeypatch):
+    import httpx
+
+    from rental.app import app
+    from rental.auth import issue
+    from rental.sources import SourceUnavailable
+
+    s, _, _ = system
+    monkeypatch.setattr(app.state, "service", s, raising=False)
+
+    async def station(name):
+        raise SourceUnavailable("stations", 404 if name == "missing" else 503)
+
+    monkeypatch.setattr(s.sources, "station", station)
+    headers = {"Authorization": "Bearer " + issue("u", "local-demo-auth-secret")}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://backend"
+    ) as client:
+        missing = await client.get("/v1/stations/missing", headers=headers)
+        offline = await client.get("/v1/stations/offline", headers=headers)
+    assert (missing.status_code, missing.json()["error"]) == (404, "STATION_NOT_FOUND")
+    assert (offline.status_code, offline.json()["error"]) == (503, "STATION_UNAVAILABLE")

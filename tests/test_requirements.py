@@ -162,7 +162,7 @@ async def test_order_over_1kb_is_retained_after_return_and_pool_reconnect(system
     bank = "powerbank-" + "x" * 1024
     world.banks = [bank]
     order = await active(s, jobs)
-    await s.returned("station", bank, utcnow())
+    await s.returned("station", bank, utcnow(), order["id"])
     await drain(s, jobs)
     expected = await s.info("alice", order["id"])
     recovered = await connect(postgres_url)

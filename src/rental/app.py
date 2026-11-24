@@ -11,6 +11,7 @@ from uuid import UUID
 
 import asyncpg
 import httpx
+import orjson
 from fastapi import Depends, FastAPI, Header, Request, Response
 from fastapi.responses import JSONResponse
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
@@ -53,22 +54,41 @@ async def lifespan(app):
 app = FastAPI(title="Powerbank Rental", lifespan=lifespan)
 
 
-@app.middleware("http")
-async def metrics_and_limit(request: Request, call_next):
-    global active
-    if active >= LIMIT:
-        REQUESTS.labels(request.method, "overloaded", "429").inc()
-        return JSONResponse({"error": "OVERLOADED"}, status_code=429, headers={"Retry-After": "1"})
-    active += 1
-    begin = time.monotonic()
-    try:
-        response = await call_next(request)
-        route = getattr(request.scope.get("route"), "path", "unmatched")
-        LATENCY.labels(request.method, route).observe(time.monotonic() - begin)
-        REQUESTS.labels(request.method, route, str(response.status_code)).inc()
-        return response
-    finally:
-        active -= 1
+class RequestMetrics:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        global active
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        method = scope["method"]
+        if active >= LIMIT:
+            REQUESTS.labels(method, "overloaded", "429").inc()
+            response = JSONResponse(
+                {"error": "OVERLOADED"}, status_code=429, headers={"Retry-After": "1"}
+            )
+            return await response(scope, receive, send)
+        active += 1
+        started = time.monotonic()
+        status = 500
+
+        async def send_response(message):
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_response)
+        finally:
+            active -= 1
+            route = getattr(scope.get("route"), "path", "unmatched")
+            LATENCY.labels(method, route).observe(time.monotonic() - started)
+            REQUESTS.labels(method, route, str(status)).inc()
+
+
+app.add_middleware(RequestMetrics)
 
 
 async def service(request: Request):
@@ -97,7 +117,10 @@ async def problem(request, exc):
 
 @app.exception_handler(SourceUnavailable)
 async def unavailable(request, exc):
-    return JSONResponse({"error": str(exc)}, status_code=503)
+    code = {"stations": "STATION_UNAVAILABLE", "tariffs": "TARIFF_UNAVAILABLE"}.get(
+        exc.name, str(exc)
+    )
+    return JSONResponse({"error": code}, status_code=503)
 
 
 @app.exception_handler(asyncpg.PostgresError)
@@ -129,7 +152,12 @@ class OfferRequest(BaseModel):
 
 @app.get("/v1/stations/{station_id}")
 async def station(station_id: str, user=Depends(identity), s=Depends(service)):
-    return await s.sources.station(station_id)
+    try:
+        return await s.sources.station(station_id)
+    except SourceUnavailable as exc:
+        if exc.status_code == 404:
+            raise Problem(404, "STATION_NOT_FOUND") from exc
+        raise
 
 
 @app.post("/v1/offers", status_code=201)
@@ -158,14 +186,21 @@ async def start(offer_id: UUID, user=Depends(identity), s=Depends(service)):
     return await s.start(user, offer_id)
 
 
+def order_response(info):
+    # asyncpg returns its own UUID type. All other fields are native JSON or datetimes.
+    body = dict(info, id=str(info["id"]), offer_id=str(info["offer_id"]))
+    return Response(orjson.dumps(body), media_type="application/json")
+
+
 @app.get("/v1/orders/current")
 async def current(user=Depends(identity), s=Depends(service)):
-    return await s.info(user) or Response(status_code=204)
+    info = await s.info(user)
+    return order_response(info) if info else Response(status_code=204)
 
 
 @app.get("/v1/orders/{order_id}")
 async def order(order_id: UUID, user=Depends(identity), s=Depends(service)):
-    return await s.info(user, order_id)
+    return order_response(await s.info(user, order_id))
 
 
 @app.get("/v1/me/debt")
@@ -183,16 +218,18 @@ async def pay_debt(
 
 
 class ReturnRequest(BaseModel):
+    order_id: UUID
     powerbank_id: str
     returned_at: AwareDatetime
 
 
 @app.post("/v1/stations/{station_id}/returns", dependencies=[Depends(internal)])
 async def returned(station_id: str, body: ReturnRequest, s=Depends(service)):
-    return await s.returned(station_id, body.powerbank_id, body.returned_at)
+    return await s.returned(station_id, body.powerbank_id, body.returned_at, body.order_id)
 
 
 class PaymentResult(BaseModel):
+    processed_at: AwareDatetime | None = None
     operation_id: str
     status: str = Field(pattern="^(succeeded|failed)$")
     hold_id: str | None = None

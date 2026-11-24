@@ -12,6 +12,7 @@ import os
 import time
 from contextlib import asynccontextmanager
 from copy import deepcopy
+from datetime import datetime, timezone
 from uuid import uuid4
 
 import aio_pika
@@ -23,8 +24,12 @@ from adjacent.app import TOKEN, authorize, state
 from rental.jobs import QUEUE
 
 RECOVERY_SECONDS = float(os.getenv("PAYMENTS_RECOVERY_INTERVAL_SECONDS", "60"))
-REQUESTS_PER_SECOND = float(os.getenv("PAYMENTS_REQUESTS_PER_SECOND", "50"))
+REQUESTS_PER_SECOND = float(os.getenv("PAYMENTS_REQUESTS_PER_SECOND", "150"))
 wakeup = None
+
+
+def payment_time():
+    return datetime.now(timezone.utc)
 
 
 async def wait_recovery():
@@ -118,6 +123,7 @@ def execute(command):
             if hold:
                 balances[user] += hold["amount"]
                 hold["amount"] = 0
+        result["processed_at"] = payment_time().isoformat()
         data["operations"][command["operation_id"]] = {
             "request": canonical,
             "result": result,
@@ -129,6 +135,7 @@ def execute(command):
 async def receive(message):
     # Prefetch=1: retain a deferred command unacknowledged instead of a hot requeue loop.
     while True:
+        started = time.monotonic()
         try:
             command = json.loads(message.body)
             result = await asyncio.to_thread(execute, command)
@@ -146,7 +153,7 @@ async def receive(message):
                 command["command"],
                 result["status"],
             )
-            await asyncio.sleep(1 / REQUESTS_PER_SECOND)
+            await asyncio.sleep(max(0, started + 1 / REQUESTS_PER_SECOND - time.monotonic()))
             await message.ack()
             return
 
@@ -170,6 +177,7 @@ async def callback_loop():
                 if offline:
                     break
                 try:
+                    started = time.monotonic()
                     await asyncio.sleep(delay)
                     response = await client.post(
                         os.getenv("BACKEND_URL", "http://localhost:8000")
@@ -180,7 +188,9 @@ async def callback_loop():
                     response.raise_for_status()
                     with state() as data:
                         data["operations"][op]["delivered"] = True
-                    await asyncio.sleep(1 / REQUESTS_PER_SECOND)
+                    await asyncio.sleep(
+                        max(0, started + 1 / REQUESTS_PER_SECOND - time.monotonic())
+                    )
                 except httpx.HTTPError:
                     log.warning("callback_deferred operation_id=%s", op)
                     with state() as data:

@@ -28,7 +28,7 @@ class Jobs:
         self.payment_control = service.payment_control
         self._recovery_lock = asyncio.Lock()
 
-    async def publish(self, payload):
+    async def prepare_publisher(self):
         async with self._broker_connect_lock:
             if monotonic() < self.reconnect_at:
                 raise ConnectionError("broker backoff")
@@ -39,6 +39,8 @@ class Jobs:
             if self.channel is None or self.channel.is_closed:
                 self.channel = await self.connection.channel(publisher_confirms=True)
                 await self.channel.declare_queue(QUEUE, durable=True)
+
+    async def publish(self, payload):
         await self.channel.default_exchange.publish(
             aio_pika.Message(
                 json.dumps(payload).encode(),
@@ -104,7 +106,12 @@ class Jobs:
         cfg = await self.service.sources.config()
         async with self.service.pool.acquire() as c:
             ids = await c.fetch("""SELECT id FROM orders o WHERE settled_at IS NULL AND (
-                (status='active' AND (next_charge_at<=now() OR buyout_at<=now())) OR
+                (status='active' AND (buyout_at<=now() OR
+                    (next_charge_at<=now() AND COALESCE((
+                        SELECT ch.status='failed' AND ch.failure_category!='permanent'
+                        AND ch.next_retry_at<=now() FROM charges ch WHERE ch.order_id=o.id
+                        AND ch.kind='final' AND ch.status IN ('pending','failed')
+                        ORDER BY ch.created_at,ch.id LIMIT 1), true)))) OR
                 EXISTS (SELECT 1 FROM charges ch WHERE ch.order_id=o.id AND ch.status='failed'
                     AND ch.next_retry_at<=now() AND ch.failure_category='temporary'
                     AND (ch.kind!='final' OR o.status='active')) OR
@@ -318,7 +325,7 @@ class Jobs:
         # Retry only definitive failures. An unknown outcome reuses its existing attempt ID.
         await c.execute(
             """UPDATE charges SET status='pending',attempts=attempts+1,
-            published_at=NULL,next_retry_at=NULL,next_check_at=NULL WHERE order_id=$1 AND status='failed'
+            published_at=NULL,dispatch_started_at=NULL,processed_at=NULL,next_retry_at=NULL,next_check_at=NULL WHERE order_id=$1 AND status='failed'
             AND next_retry_at<=$2 AND failure_category IN ('insufficient_funds','temporary')
             AND (failure_category!='insufficient_funds' OR EXISTS(
                 SELECT 1 FROM orders o WHERE o.id=charges.order_id
@@ -360,7 +367,7 @@ class Jobs:
             return
         await c.execute(
             """UPDATE charges SET status='pending',attempts=attempts+1,post_return_retry=true,
-            published_at=NULL,next_retry_at=NULL,next_check_at=NULL WHERE id=$1""",
+            published_at=NULL,dispatch_started_at=NULL,processed_at=NULL,next_retry_at=NULL,next_check_at=NULL WHERE id=$1""",
             head["id"],
         )
 
@@ -397,6 +404,13 @@ class Jobs:
                 "hold_id": hold["hold_id"],
             }
             try:
+                await self.prepare_publisher()
+                if charge["kind"] == "final" and charge["dispatch_started_at"] is None:
+                    # Commit separately before AMQP: a crash after the send cannot hide an
+                    # uncertain debit from the buyout decision. The order lock serializes callbacks.
+                    await self.service.pool.execute(
+                        "UPDATE charges SET dispatch_started_at=$2 WHERE id=$1", charge["id"], now
+                    )
                 await self.publish(payload)
             except Exception as exc:
                 self.reconnect_at = monotonic() + 2
@@ -423,8 +437,17 @@ class Jobs:
                 log.exception("scheduler_tick_failed")
             await asyncio.sleep(interval)
 
+    async def expire_request_keys(self):
+        await self.service.pool.execute(
+            """WITH expired AS (SELECT user_id,endpoint,key FROM idempotency_keys
+                WHERE expires_at<=now() ORDER BY expires_at LIMIT 2000 FOR UPDATE SKIP LOCKED)
+               DELETE FROM idempotency_keys k USING expired e
+               WHERE (k.user_id,k.endpoint,k.key)=(e.user_id,e.endpoint,e.key)"""
+        )
+
     async def run(self):
         async with asyncio.TaskGroup() as group:
+            group.create_task(self._loop(self.expire_request_keys, interval=60))
             group.create_task(self._loop(self.service.sources.refresh_tariffs, interval=600))
             for action in (
                 self.issue_tick,

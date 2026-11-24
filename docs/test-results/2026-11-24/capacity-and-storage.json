@@ -1,0 +1,72 @@
+{
+  "environment": "Local native Python 3.12, PostgreSQL and RabbitMQ; HTTP between six services. Accelerated billing every 0.5 s.",
+  "payment_limit_per_second": 150,
+  "peak_run": {
+    "offered_starts_per_second": 20,
+    "seconds": 20,
+    "separate_debt_scenario": 1,
+    "totals": {
+      "offer:201": 401,
+      "start:201": 401,
+      "status:200": 1965,
+      "view:200": 4010,
+      "periodic_payment_verified": 401,
+      "debt_retry_verified": 1,
+      "return:200": 401,
+      "final:200": 2137,
+      "completed_rentals": 401
+    },
+    "commands": {
+      "reserve_deposit": 401,
+      "charge_payment": 1511,
+      "release_deposit": 401
+    },
+    "max_commands_in_one_wall_clock_second": 122,
+    "max_commands_per_second_over_five_consecutive_seconds": 107.8,
+    "errors": {},
+    "slo_violations": {},
+    "p95_ms": {
+      "offer": 12.69,
+      "start": 10.11,
+      "status": 6.43,
+      "issuance_total": 2766.48,
+      "view": 7.31,
+      "return": 12.23,
+      "final": 6.63
+    }
+  },
+  "storage": {
+    "n": 20000,
+    "tables": {
+      "orders": {
+        "rows": 20000,
+        "heap_bytes": 6586368,
+        "indexes_bytes": 2867200
+      },
+      "offers": {
+        "rows": 20000,
+        "heap_bytes": 4128768,
+        "indexes_bytes": 647168
+      },
+      "charges": {
+        "rows": 120000,
+        "heap_bytes": 24256512,
+        "indexes_bytes": 11403264
+      },
+      "debts": {
+        "rows": 20000,
+        "heap_bytes": 1900544,
+        "indexes_bytes": 1376256
+      },
+      "idempotency_keys": {
+        "rows": 20000,
+        "heap_bytes": 13688832,
+        "indexes_bytes": 2441216
+      }
+    },
+    "method": "20,000 distinct copies of a settled rental, same column types and indexes, 1 hold, 4 debits and 1 release per rental. REINDEX, then pg_table_size and pg_indexes_size. One distinct user per rental. Decimal GB/TB.",
+    "durable_bytes_per_rental_using_measured_order": 2658.304,
+    "durable_bytes_per_rental_allowing_1000_byte_order": 3328.9856,
+    "expiry_hours_for_idempotency_keys": 24
+  }
+}

@@ -26,7 +26,11 @@ def test_returns_in_reverse_order_preserve_other_rented_powerbanks(tmp_path, mon
     monkeypatch.setattr(module, "STATE", tmp_path / "state.json")
     monkeypatch.setattr(module, "ROLE", "stations")
     monkeypatch.setattr(
-        httpx, "post", lambda *a, **kw: httpx.Response(200, json={"status": "closed"})
+        httpx,
+        "post",
+        lambda *a, **kw: httpx.Response(
+            200, json={"status": "closed", "order_id": kw["json"]["order_id"]}
+        ),
     )
     issued = [
         module.eject(module.Eject(station_id="one", operation_id=f"order-{i}"), module.TOKEN)
@@ -88,3 +92,18 @@ def test_ejection_requires_service_token(tmp_path, monkeypatch):
             ).status_code
             == 401
         )
+
+
+def test_upgrade_preserves_original_order_and_timestamp(tmp_path, monkeypatch):
+    monkeypatch.setattr(module, "STATE", tmp_path / "legacy.json")
+    ts = "2026-01-01T12:00:00+00:00"
+    with module.state() as data:
+        data["operations"] = {"old": {"operation_id": "old", "powerbank_id": "pb", "issued_at": ts}}
+        data["returns"] = {"pb": {"returned_at": ts, "station_id": "s"}}
+    with module.state() as data:
+        assert module.station_returns(data)["old"] == {
+            "returned_at": ts,
+            "station_id": "s",
+            "powerbank_id": "pb",
+        }
+        assert data["bank_orders"] == {"pb": "old"}

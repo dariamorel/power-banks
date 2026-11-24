@@ -9,6 +9,7 @@ from test_rental import active, deliver
 from test_review_regressions import drain
 
 from adjacent import app as provider
+from adjacent import payments
 from adjacent.payments import execute
 from rental import jobs as jobs_module
 from rental import service as service_module
@@ -19,16 +20,27 @@ def freeze(monkeypatch):
     now = service_module.utcnow()
     monkeypatch.setattr(service_module, "utcnow", lambda: now)
     monkeypatch.setattr(jobs_module, "utcnow", lambda: now)
+    monkeypatch.setattr(payments, "payment_time", lambda: now)
     return now
 
 
 async def elapsed(service, order, now, seconds):
-    async with service.pool.acquire() as c:
+    async with service.pool.acquire() as c, c.transaction():
+        # Shift historical events with the start, preserving their original rental age.
+        start = now - timedelta(seconds=seconds)
+        old = await c.fetchval("SELECT started_at FROM orders WHERE id=$1", order["id"])
         await c.execute(
-            "UPDATE orders SET started_at=$2,next_charge_at=$3 WHERE id=$1",
+            """UPDATE charges SET processed_at=processed_at+$2::interval,
+               dispatch_started_at=dispatch_started_at+$2::interval WHERE order_id=$1""",
+            order["id"],
+            start - old,
+        )
+        await c.execute(
+            "UPDATE orders SET started_at=$2,next_charge_at=$3,buyout_at=buyout_at+$4::interval WHERE id=$1",
             order["id"],
             now - timedelta(seconds=seconds),
             now - timedelta(seconds=1),
+            start - old,
         )
 
 
@@ -137,7 +149,7 @@ async def test_return_after_total_cost_exceeds_R_still_closes_normally(system, m
     await jobs.tick()
     await deliver(service, jobs)
     await elapsed(service, order, now, 1500)
-    returned = await service.returned("return-station", order["powerbank_id"], now)
+    returned = await service.returned("return-station", order["powerbank_id"], now, order["id"])
     assert returned["status"] == "closed"
     await drain(service, jobs)
     final = await service.info("alice", order["id"])
@@ -175,3 +187,52 @@ async def test_delayed_payment_result_reduces_debt_without_reopening_buyout(
             )
             == 1
         )
+
+
+@pytest.mark.parametrize("early_payment", [True, False])
+@pytest.mark.parametrize("physical_return", [True, False])
+async def test_unknown_debit_resolved_by_execution_time(
+    system, monkeypatch, early_payment, physical_return
+):
+    from rental.service import Problem
+
+    service, jobs, world = system
+    world.config["max_debt_R"] = 1000
+    order = await active(service, jobs)
+    now = service_module.utcnow()
+    clock = [now]
+    for module in (jobs_module, service_module):
+        monkeypatch.setattr(module, "utcnow", lambda: clock[0])
+    monkeypatch.setattr(payments, "payment_time", lambda: clock[0])
+    await elapsed(service, order, now, 900)
+    await jobs.tick()
+    command = jobs.messages.pop()
+    assert command["amount"] == 900
+    if early_payment:
+        execute(command)
+    clock[0] += timedelta(seconds=300)
+    # Receipt is missing. Scheduler must wait for the earlier attempted debit.
+    await service.pool.execute(
+        "UPDATE orders SET buyout_at=now(),next_charge_at=now() WHERE id=$1", order["id"]
+    )
+    await jobs.billing_tick()
+    assert (await service.info("alice", order["id"]))["status"] == "active"
+    if physical_return:
+        with pytest.raises(Problem, match="RETURN_AWAITS_PAYMENT_RESULT"):
+            await service.returned("station", order["powerbank_id"], clock[0], order["id"])
+        assert (await service.info("alice", order["id"]))["status"] == "closed"
+    result = execute(command)
+    await service.payment_result(result)
+    await service.payment_result(result)
+    info = await service.info("alice", order["id"])
+    assert info["paid_amount"] == 900
+    if early_payment:
+        assert info["status"] == ("closed" if physical_return else "active")
+        assert info["debt"] == 300
+    else:
+        assert (
+            info["status"] == "bought_out" and info["total_amount"] == 1000 and info["debt"] == 100
+        )
+    if physical_return:
+        receipt = await service.returned("station", order["powerbank_id"], clock[0], order["id"])
+        assert receipt["status"] == info["status"]
