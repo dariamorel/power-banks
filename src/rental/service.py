@@ -6,7 +6,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
-from rental.domain import accrued, price
+from rental.domain import accrued, debt_limit_at, price
 from rental.payment_control import PaymentControl
 from rental.payment_failures import failure_category
 
@@ -295,7 +295,7 @@ class RentalService:
             payment_status = (
                 "settled" if row["settled_at"] else "requires_attention" if failure else "pending"
             )
-            amount = accrued(row, utcnow(), row["buyout_limit"])
+            amount = accrued(row, utcnow(), paid)
             return row | {
                 "accrued_amount": amount,
                 "paid_amount": int(paid),
@@ -318,7 +318,7 @@ class RentalService:
             user,
         )
         return sum(
-            max(0, accrued(dict(o), utcnow(), o["buyout_limit"]) - int(o["paid"])) for o in rows
+            max(0, accrued(dict(o), utcnow(), int(o["paid"])) - int(o["paid"])) for o in rows
         )
 
     async def debt(self, user):
@@ -349,15 +349,15 @@ class RentalService:
             )
             for row in orders:
                 order = dict(row)
+                paid = await self.net_paid(c, order["id"])
                 if order["status"] == "active":
-                    cost = accrued(order, utcnow(), order["buyout_limit"])
+                    cost = accrued(order, utcnow(), paid)
                     await c.execute(
                         "UPDATE orders SET accrued_amount=$2 WHERE id=$1", order["id"], cost
                     )
                 else:
                     cost = order["total_amount"]
                     await self.reconcile_closed(c, order)
-                paid = await self.net_paid(c, order["id"])
                 outstanding = await c.fetch(
                     """SELECT * FROM charges WHERE order_id=$1 AND kind='final'
                     AND status IN ('pending','failed')""",
@@ -428,31 +428,28 @@ class RentalService:
                 raise Problem(404, "POWERBANK_NOT_FOUND")
             if order["status"] == "closed" and returned_at >= order["finished_at"]:
                 return {"order_id": order["id"], "status": "closed"}
-            if (
-                order["status"] == "bought_out"
-                and order["buyout_at"]
-                and returned_at >= order["buyout_at"]
-            ):
+            if order["status"] == "bought_out" and returned_at >= order["finished_at"]:
                 return {"order_id": order["id"], "status": "bought_out"}
+            paid = await self.net_paid(c, order["id"])
             amount = accrued(
                 dict(order) | {"status": "active", "finished_at": returned_at},
                 returned_at,
-                order["buyout_limit"],
+                paid,
             )
-            status = "bought_out" if amount >= order["buyout_limit"] else "closed"
-            finished = (
-                order["buyout_at"] if status == "bought_out" and order["buyout_at"] else returned_at
-            )
+            status = "bought_out" if amount - paid >= order["buyout_limit"] else "closed"
+            deadline = debt_limit_at(order, paid)
+            finished = deadline if status == "bought_out" else returned_at
             updated = await c.fetchrow(
                 """UPDATE orders SET status=$2,finished_at=$3,finish_station_id=$4,
                 accrued_amount=$5,total_amount=$5,next_charge_at=NULL,bought_out=$6,
-                settled_at=NULL,updated_at=now() WHERE id=$1 RETURNING *""",
+                buyout_at=$7,settled_at=NULL,updated_at=now() WHERE id=$1 RETURNING *""",
                 order["id"],
                 status,
                 finished,
                 station_id,
                 amount,
                 status == "bought_out",
+                deadline,
             )
             await c.execute(
                 "UPDATE powerbanks SET status=$2,station_id=$3,updated_at=now() WHERE id=$1",
@@ -518,11 +515,17 @@ class RentalService:
                 and category != "temporary"
             ):
                 await c.execute("UPDATE orders SET status='failed' WHERE id=$1", order_id)
-            # Historical prices are immutable. Active rentals use their own R snapshot.
+            # Historical totals are immutable. Active rentals use their own debt threshold R.
             order = dict(await c.fetchrow("SELECT * FROM orders WHERE id=$1", order_id))
             if order["status"] == "active":
-                cost = accrued(order, utcnow(), order["buyout_limit"])
-                await c.execute("UPDATE orders SET accrued_amount=$2 WHERE id=$1", order_id, cost)
+                paid = await self.net_paid(c, order_id)
+                cost = accrued(order, utcnow(), paid)
+                await c.execute(
+                    "UPDATE orders SET accrued_amount=$2,buyout_at=$3 WHERE id=$1",
+                    order_id,
+                    cost,
+                    debt_limit_at(order, paid),
+                )
             await self.reconcile_closed(c, order)
             await self.update_debt(c, order["user_id"])
         if category == "temporary":

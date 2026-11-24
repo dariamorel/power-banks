@@ -422,7 +422,12 @@ async def run(args):
                 await compose("restart", "backend")
                 await start("backend")
                 user, _, value = await offer(station=station)
+                await request(8105, "PUT", f"/internal/balances/{user}", json={"amount": 0})
                 order = await activate(user, value)
+                unpaid = await until(user, order, lambda o: o["status"] == "bought_out")
+                assert unpaid["debt"] == 200 and unpaid["paid_amount"] == 0
+                await request(8105, "PUT", f"/internal/balances/{user}", json={"amount": 1000})
+                await request(8000, "POST", "/v1/me/debt/payments", user=user, expected=202)
                 sold = await until(
                     user,
                     order,
@@ -435,7 +440,7 @@ async def run(args):
                 )
                 await asyncio.sleep(1)
                 assert (await info(user, order))["accrued_amount"] == 200
-                return {"R_kopecks": 200, "definition": "paid + debt of this rental"}
+                return {"R_kopecks": 200, "definition": "unpaid debt of this rental"}
 
             await check("buyout at R stops accrual", buyout)
         finally:

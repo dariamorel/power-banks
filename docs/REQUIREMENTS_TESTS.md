@@ -45,7 +45,7 @@ uv run --no-dev python scripts/stack.py ps
 | FR-07 — регулярные списания | До возврата проходят два отдельных списания; второе покрывает только новый прирост стоимости. | `uv run pytest tests/test_requirements.py::test_two_periodic_payments_charge_only_new_accrual_before_return -q` |
 | FR-08 — долг | Недостаток денег создаёт долг; отдельно проверяется долг при отказе payments. | `uv run pytest tests/test_rental.py::test_failed_charge_debt_then_new_attempt_after_top_up -q`<br>`uv run --no-dev --env-file .env python scripts/verify_stack.py --case payments_outage` |
 | FR-09 — повторы долга | После подтверждённого отказа и пополнения проходит новая попытка того же платежа. | `uv run pytest tests/test_rental.py::test_failed_charge_debt_then_new_attempt_after_top_up -q` |
-| FR-10 — выкуп при R ⚠ | Проверяется выкуп и остановка начислений при **оплачено + долг одной аренды = R**. Это расходится с формулировкой RFC «только долг», см. оговорку ниже. | `uv run pytest tests/test_rental.py::test_buyout_uses_paid_plus_debt_and_stops_accrual -q` |
+| FR-10 — выкуп при R | Выкуп при неоплаченном долге текущей аренды = R. Успешные оплаты отодвигают выкуп, общая стоимость может превышать R, долги других аренд не вызывают выкуп. | `uv run pytest tests/test_rental.py::test_buyout_uses_unpaid_debt_and_stops_accrual tests/test_buyout_debt_threshold.py -q` |
 | FR-11 — фолбэк users | Без users нет подписки/статуса trusted: обычный залог, базовый бесплатный период и повышенная цена при дефиците. | `uv run pytest tests/test_sources.py::test_users_failure_uses_regular_deposit_and_no_subscription -q` |
 | FR-12 — недоступность payments | При отключённом payments ПБ выдаётся, появляется долг; после включения списания завершаются. | `uv run --no-dev --env-file .env python scripts/verify_stack.py --case payments_outage` |
 | FR-13 — один ПБ в одной аренде | При одновременных запросах двух пользователей единственный ПБ выдаётся только одному. | `uv run pytest tests/test_rental.py::test_one_bank_cannot_be_issued_to_two_users -q` |
@@ -75,7 +75,7 @@ uv run --no-dev python scripts/stack.py ps
 | ДЗ-8.3 — «Снимать платежи регулярно в течение аренды» | Два последовательных списания до возврата, без повторного взыскания уже оплаченной суммы. | `uv run pytest tests/test_requirements.py::test_two_periodic_payments_charge_only_new_accrual_before_return -q` |
 | ДЗ-8.4 — «Если закончились средства — навесить долг» | После отказа INSUFFICIENT_FUNDS стоимость остаётся долгом. | `uv run pytest tests/test_rental.py::test_failed_charge_debt_then_new_attempt_after_top_up -q` |
 | ДЗ-8.5 — «Периодические попытки списания долга» | После пополнения новая попытка проходит успешно; ID платежа прежний, номер попытки новый. | `uv run pytest tests/test_rental.py::test_failed_charge_debt_then_new_attempt_after_top_up -q` |
-| ДЗ-8.6 — «Сумма выплат (долга) достигла R — завершить аренду, считать ПБ выкупленным» | Статус bought_out, стоимость ограничена R и больше не растёт. Здесь R — оплачено + долг этой аренды. | `uv run pytest tests/test_rental.py::test_buyout_uses_paid_plus_debt_and_stops_accrual -q` |
+| ДЗ-8.6 — «Сумма выплат (долга) достигла R — завершить аренду, считать ПБ выкупленным» | R трактуется как неоплаченный долг этой аренды. При его достижении — bought_out и остановка начислений, долг сохраняется. | `uv run pytest tests/test_rental.py::test_buyout_uses_unpaid_debt_and_stops_accrual tests/test_buyout_debt_threshold.py -q` |
 | ДЗ-8.7 — расширение целиком под нагрузкой | 100 аренд + одна проверка недостатка средств/пополнения; каждая аренда оплачивается до возврата, затем закрывается. | `uv run --no-dev --env-file .env python scripts/emulate.py --rps 10 --seconds 10 --views 10 --accelerated --rental-seconds 3 --debt-scenario --output reports/team8-load.json` |
 
 ## Источники: каждый пункт ДЗ
@@ -123,9 +123,9 @@ uv run --no-dev python scripts/stack.py restart backend
 - **NFR-03 покрыт частично**: тест доказывает поддержку строки ≥1 КБ и сохранность
   завершённой аренды после переподключения к БД. Не доказывает бессрочный рост,
   ёмкость за несколько лет и автоматическое масштабирование.
-- **FR-10 расходится с RFC**: код и тесты считают R как «оплачено + долг одной аренды»,
-  а текущая формулировка RFC говорит только о задолженности пользователя.
-  Тест не выдаётся за подтверждение обеих трактовок.
+- **Уточнение FR-10**: R — неоплаченный долг текущей аренды. В RFC написано
+  «задолженность пользователя»; агрегирование только по текущей аренде уточнено
+  отдельно. Уже оплаченные суммы не учитываются в пороге выкупа.
 - Автоматический failover PostgreSQL из ADR не реализован и не считается проверенным.
 - Старые нагрузочные результаты не перезапускались ради этой таблицы:
   они приведены в [отчёте о тестировании](TESTING.md).
@@ -192,3 +192,14 @@ callback через GET. Планировщик работает через на
 доступа после оплаты. Уже выполненная станцией выдача с потерянным ответом
 восстанавливается, даже если лимит за это время изменился. Python и временный
 PostgreSQL, без Docker; HTTP и очередь управляются тестом.
+
+
+### Выкуп по неоплаченному долгу текущей аренды
+
+`uv run pytest tests/test_buyout_debt_threshold.py -q` — 9 проверок с параметризацией.
+Пример 3000 ₽ начислено, 2500 ₽ оплачено, 500 ₽ долга не завершает аренду при R=3000 ₽.
+Проверяются регулярные оплаты свыше R, выкуп при достижении R именно долгом,
+погашение после выкупа без возобновления начислений, независимость от старых долгов,
+обычный возврат при общей стоимости выше R, запоздалый результат платежа и точный
+момент достижения порога с округлением до копейки. Python, временный PostgreSQL,
+платёжный исполнитель реальный, HTTP/доставка управляются тестом.

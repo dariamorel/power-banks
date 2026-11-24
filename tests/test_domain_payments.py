@@ -16,9 +16,9 @@ def test_free_period_and_fractional_kopecks():
         "price_per_hour": 10000,
         "free_period_min": 5,
     }
-    assert accrued(order, start + timedelta(minutes=5), 300000) == 0
-    assert accrued(order, start + timedelta(minutes=6), 300000) == 167
-    assert accrued(order, start + timedelta(hours=100), 300000) == 300000
+    assert accrued(order, start + timedelta(minutes=5)) == 0
+    assert accrued(order, start + timedelta(minutes=6)) == 167
+    assert accrued(order, start + timedelta(hours=100)) == 999167
 
 
 def test_subscription_bug_in_starter_is_fixed():

@@ -132,7 +132,7 @@ async def test_failed_charge_debt_then_new_attempt_after_top_up(system):
     assert info["paid_amount"] >= 10
 
 
-async def test_buyout_uses_paid_plus_debt_and_stops_accrual(system):
+async def test_buyout_uses_unpaid_debt_and_stops_accrual(system):
     s, j, w = system
     w.config["max_debt_R"] = 5
     order = await active(s, j)

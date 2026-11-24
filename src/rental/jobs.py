@@ -8,7 +8,7 @@ from time import monotonic
 
 import aio_pika
 
-from rental.domain import accrued, operation_id
+from rental.domain import accrued, debt_limit_at, operation_id
 from rental.service import utcnow
 from rental.sources import SourceUnavailable
 
@@ -226,6 +226,8 @@ class Jobs:
                 from datetime import datetime
 
                 started = datetime.fromisoformat(result["issued_at"])
+                order.update(started_at=started, status="active")
+                deadline = debt_limit_at(order, await self.service.net_paid(c, order["id"]))
                 await c.execute(
                     """UPDATE orders SET status='active',powerbank_id=$2,started_at=$3,
                     next_charge_at=$4,buyout_at=$5 WHERE id=$1""",
@@ -233,26 +235,14 @@ class Jobs:
                     result["powerbank_id"],
                     started,
                     started + timedelta(seconds=cfg["billing_period"]),
-                    started
-                    + timedelta(
-                        seconds=order["free_period_min"] * 60
-                        + order["buyout_limit"] * 3600 / order["price_per_hour"]
-                    )
-                    if order["price_per_hour"]
-                    else None,
+                    deadline,
                 )
                 order.update(
                     status="active",
                     powerbank_id=result["powerbank_id"],
                     started_at=started,
                     next_charge_at=started + timedelta(seconds=cfg["billing_period"]),
-                    buyout_at=started
-                    + timedelta(
-                        seconds=order["free_period_min"] * 60
-                        + order["buyout_limit"] * 3600 / order["price_per_hour"]
-                    )
-                    if order["price_per_hour"]
-                    else None,
+                    buyout_at=deadline,
                 )
                 await c.execute(
                     """INSERT INTO powerbanks(id,station_id,status) VALUES($1,$2,'rented')
@@ -267,21 +257,28 @@ class Jobs:
     async def process(self, c, order, cfg):
         now = utcnow()
         if order["status"] == "active":
-            amount = accrued(order, now, order["buyout_limit"])
-            await c.execute("UPDATE orders SET accrued_amount=$2 WHERE id=$1", order["id"], amount)
+            paid = await self.service.net_paid(c, order["id"])
+            amount = accrued(order, now, paid)
+            deadline = debt_limit_at(order, paid)
+            await c.execute(
+                "UPDATE orders SET accrued_amount=$2,buyout_at=$3 WHERE id=$1",
+                order["id"],
+                amount,
+                deadline,
+            )
             order["accrued_amount"] = amount
-            if amount >= order["buyout_limit"]:
+            if amount - paid >= order["buyout_limit"]:
                 await c.execute(
                     """UPDATE orders SET status='bought_out',bought_out=true,
                     finished_at=$2,total_amount=$3,next_charge_at=NULL WHERE id=$1""",
                     order["id"],
-                    order["buyout_at"] or now,
+                    deadline,
                     amount,
                 )
                 await c.execute(
                     "UPDATE powerbanks SET status='sold' WHERE id=$1", order["powerbank_id"]
                 )
-                order.update(status="bought_out", finished_at=order["buyout_at"] or now)
+                order.update(status="bought_out", finished_at=deadline)
             await self.service.update_debt(c, order["user_id"])
         order = dict(await c.fetchrow("SELECT * FROM orders WHERE id=$1", order["id"]))
         if order["status"] in ("closed", "bought_out", "failed"):
