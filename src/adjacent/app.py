@@ -267,14 +267,14 @@ def eject(body: Eject, x_service_token: str = Header(default="")):
         return deepcopy(result)
 
 
-@app.get("/operations/{operation_id}")
-def operation(operation_id: str, x_service_token: str = Header(default="")):
+@app.get("/ejections/{order_id}")
+def operation(order_id: str, x_service_token: str = Header(default="")):
     authorize(x_service_token)
     require("stations")
     with state() as data:
-        if operation_id not in data["operations"]:
+        if order_id not in data["operations"]:
             raise HTTPException(404, "OPERATION_NOT_FOUND")
-        return deepcopy(data["operations"][operation_id])
+        return deepcopy(data["operations"][order_id])
 
 
 class ReturnBank(BaseModel):

@@ -71,6 +71,32 @@ class RentalService:
             user,
         )
 
+    async def record_accrual(self, c, order, now, cfg, paid):
+        """The caller holds the order lock while updating cost and checking for buyout."""
+        amount = accrued(order, now, paid)
+        deadline = debt_limit_at(order, paid)
+        if deadline is not None and deadline <= now:
+            updated = await c.fetchrow(
+                """UPDATE orders SET status='bought_out',bought_out=true,
+                accrued_amount=$2,total_amount=$2,buyout_at=$3,finished_at=$3,next_charge_at=NULL,
+                next_debt_retry_at=$4 WHERE id=$1 RETURNING *""",
+                order["id"],
+                amount,
+                deadline,
+                now + timedelta(seconds=cfg["closed_debt_retry_interval"]),
+            )
+            await c.execute(
+                "UPDATE powerbanks SET status='sold' WHERE id=$1", order["powerbank_id"]
+            )
+        else:
+            updated = await c.fetchrow(
+                "UPDATE orders SET accrued_amount=$2,buyout_at=$3 WHERE id=$1 RETURNING *",
+                order["id"],
+                amount,
+                deadline,
+            )
+        return dict(updated)
+
     async def reconcile_closed(self, c, order):
         if order["status"] not in ("closed", "bought_out", "failed"):
             return
@@ -166,24 +192,6 @@ class RentalService:
                 now + timedelta(seconds=config["offer_ttl"]),
                 config["max_debt_R"],
             )
-            # Keep source snapshots for diagnostics and recovery; pricing is frozen in the offer.
-            await c.execute(
-                """INSERT INTO tariffs VALUES($1,$2,$3,$4,$5)
-                ON CONFLICT(id) DO UPDATE SET price_per_hour=$2,free_period_min=$3,
-                default_deposit=$4,fetched_at=$5""",
-                tariff["id"],
-                tariff["price_per_hour"],
-                tariff["free_period_min"],
-                tariff["default_deposit"],
-                tariff["fetched_at"],
-            )
-            for name, value in config.items():
-                await c.execute(
-                    """INSERT INTO configs VALUES($1,$2::jsonb,now()) ON CONFLICT(key)
-                    DO UPDATE SET value=$2::jsonb,updated_at=now()""",
-                    name,
-                    json.dumps(value),
-                )
             result = as_json(dict(row) | {"pricing_mode": profile["pricing_mode"]})
             await c.execute(
                 """INSERT INTO idempotency_keys
@@ -218,22 +226,18 @@ class RentalService:
     async def start(self, user, offer_id):
         # Replays use the original order even if the offer has expired since acceptance.
         async with self.pool.acquire() as c:
-            old = await c.fetchrow(
-                "SELECT * FROM orders WHERE offer_id=$1 AND user_id=$2", offer_id, user
-            )
-            if old:
-                return dict(old)
-        async with self.pool.acquire() as c:
             offer = await c.fetchrow(
-                "SELECT * FROM offers WHERE id=$1 AND user_id=$2", offer_id, user
+                """SELECT o.status,o.expires_at,o.station_id,r.id AS order_id FROM offers o
+                LEFT JOIN orders r ON r.offer_id=o.id WHERE o.id=$1 AND o.user_id=$2""",
+                offer_id,
+                user,
             )
             if not offer:
                 raise Problem(404, "OFFER_NOT_FOUND")
-            old = await c.fetchrow(
-                "SELECT * FROM orders WHERE offer_id=$1 AND user_id=$2", offer_id, user
-            )
-            if old:
-                return dict(old)
+            if offer["order_id"]:
+                return dict(await c.fetchrow("SELECT * FROM orders WHERE id=$1", offer["order_id"]))
+            if offer["status"] != "active" or offer["expires_at"] <= utcnow():
+                raise Problem(410, "OFFER_EXPIRED")
         config = await self.sources.config()
         await self.sources.station(offer["station_id"])  # Stations is critical at acceptance too.
         async with self.pool.acquire() as c, c.transaction():
@@ -354,32 +358,15 @@ class RentalService:
             )
             if saved is not None:
                 return json.loads(saved)
+            # Lock rentals before charges, in the same order as the scheduler and callbacks.
             orders = await c.fetch(
-                """SELECT * FROM orders WHERE user_id=$1 AND settled_at IS NULL
-                AND status IN ('active','closed','bought_out') ORDER BY id FOR UPDATE""",
+                """SELECT id FROM orders o WHERE user_id=$1 AND EXISTS (
+                    SELECT 1 FROM charges WHERE order_id=o.id AND kind='final' AND status='failed'
+                    AND failure_category IN ('insufficient_funds','temporary'))
+                ORDER BY id FOR UPDATE""",
                 user,
             )
-            for row in orders:
-                order = dict(row)
-                paid = await self.net_paid(c, order["id"])
-                if order["status"] == "active":
-                    cost = accrued(order, utcnow(), paid)
-                    await c.execute(
-                        "UPDATE orders SET accrued_amount=$2 WHERE id=$1", order["id"], cost
-                    )
-                else:
-                    cost = order["total_amount"]
-                    await self.reconcile_closed(c, order)
-                outstanding = await c.fetch(
-                    """SELECT * FROM charges WHERE order_id=$1 AND kind='final'
-                    AND status IN ('pending','failed')""",
-                    order["id"],
-                )
-                blocked = any(ch["failure_category"] == "permanent" for ch in outstanding)
-                # Account for earlier outstanding debits, including unknown outcomes.
-                remaining = max(0, cost - paid - sum(ch["amount"] for ch in outstanding))
-                if remaining and not blocked:
-                    await self.charge(c, order, "final", remaining, f"manual:{cost}:{paid}")
+            for order in orders:
                 await c.execute(
                     """UPDATE charges SET status='pending',attempts=attempts+1,
                     published_at=NULL,next_retry_at=NULL,next_check_at=NULL,post_return_retry=false
@@ -387,7 +374,6 @@ class RentalService:
                     AND failure_category IN ('insufficient_funds','temporary')""",
                     order["id"],
                 )
-            await self.update_debt(c, user)
             rows = await c.fetch(
                 """SELECT ch.* FROM charges ch JOIN orders o ON o.id=ch.order_id
                 WHERE o.user_id=$1 AND ch.kind='final' AND ch.status IN ('pending','failed')
@@ -492,6 +478,16 @@ class RentalService:
             charge = await c.fetchrow("SELECT * FROM charges WHERE id=$1 FOR UPDATE", charge_id)
             if charge["attempts"] != attempt or charge["status"] != "pending":
                 return {"accepted": True}
+            now = utcnow()
+            if (
+                order["status"] == "active"
+                and charge["kind"] == "final"
+                and result["status"] == "succeeded"
+            ):
+                paid = await self.net_paid(c, order_id)
+                deadline = debt_limit_at(order, paid)
+                if deadline is not None and deadline <= now:
+                    order = await self.record_accrual(c, order, now, config, paid)
             failed = result["status"] == "failed"
             reason = (result.get("reason") or "UNCLASSIFIED_FAILURE") if failed else None
             category = failure_category(reason) if failed else None
@@ -544,6 +540,7 @@ class RentalService:
                 charge["kind"] == "hold"
                 and result["status"] == "failed"
                 and order["status"] == "starting"
+                and order["issue_check_at"] is None
                 and category != "temporary"
             ):
                 await c.execute("UPDATE orders SET status='failed' WHERE id=$1", order_id)
@@ -551,13 +548,7 @@ class RentalService:
             order = dict(await c.fetchrow("SELECT * FROM orders WHERE id=$1", order_id))
             if order["status"] == "active":
                 paid = await self.net_paid(c, order_id)
-                cost = accrued(order, utcnow(), paid)
-                await c.execute(
-                    "UPDATE orders SET accrued_amount=$2,buyout_at=$3 WHERE id=$1",
-                    order_id,
-                    cost,
-                    debt_limit_at(order, paid),
-                )
+                order = await self.record_accrual(c, order, now, config, paid)
             await self.reconcile_closed(c, order)
             await self.update_debt(c, order["user_id"])
         if not availability_recorded:

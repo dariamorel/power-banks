@@ -232,7 +232,7 @@ def health():
     return {"status": "ok"}
 
 
-@app.get("/operations/{operation_id}")
+@app.get("/payment-operations/{operation_id}")
 def operation(operation_id: str, x_service_token: str = Header(default="")):
     authorize(x_service_token)
     with state() as data:

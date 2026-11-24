@@ -8,6 +8,7 @@ from test_rental import deliver
 
 from adjacent import app as provider
 from rental.service import Problem
+from rental.sources import SourceUnavailable
 
 
 @pytest.mark.parametrize("amount,blocked", [(999, False), (1000, True), (1001, True)])
@@ -72,24 +73,57 @@ async def test_repaying_debt_allows_a_new_order_again(system):
     assert (await service.start("alice", UUID(offer["id"])))["status"] == "starting"
 
 
-async def test_changed_limit_does_not_cancel_already_issued_pb_after_lost_response(system):
+@pytest.mark.parametrize(
+    ("late_decline", "station_received"), [(False, True), (True, True), (True, False)]
+)
+async def test_recover_real_station_issue_after_lost_response(
+    system, monkeypatch, late_decline, station_received
+):
     service, jobs, world = system
     await closed_debt(system, "alice", 10)
     offer = await service.create_offer("alice", "station", "lost-issuance-response")
     order = await service.start("alice", UUID(offer["id"]))
     await jobs.dispatch_tick()
-    await deliver(service, jobs)
-    # Station completed issuance, but its response was lost before backend saved it.
-    issued = await service.sources.request(
-        "stations",
-        "POST",
-        "/eject-powerbank",
-        json={"operation_id": str(order["id"]), "station_id": "station"},
-    )
-    banks_after_issuance = len(world.banks)
+    if late_decline:
+        hold = jobs.messages.pop()
+        await service.pool.execute(
+            "UPDATE orders SET created_at=now()-interval '1 minute' WHERE id=$1", order["id"]
+        )
+    else:
+        await deliver(service, jobs)
+
+    original = service.sources.request
+    calls = []
+
+    async def lose_response(service_name, method, path, **kwargs):
+        if service_name == "stations":
+            calls.append((method, path))
+            if method == "POST":
+                if station_received:
+                    await original(service_name, method, path, **kwargs)
+                raise SourceUnavailable("stations")
+        return await original(service_name, method, path, **kwargs)
+
+    monkeypatch.setattr(service.sources, "request", lose_response)
+    await jobs.issue_tick()
+    assert calls == [("POST", "/eject-powerbank")]
+    if late_decline:
+        await service.payment_result(
+            {
+                "operation_id": hold["operation_id"],
+                "status": "failed",
+                "reason": "INSUFFICIENT_FUNDS",
+            }
+        )
     world.config["max_debt_for_new_order"] = 10
     service.sources._config_at = float("-inf")
+    await service.pool.execute("UPDATE orders SET issue_check_at=now() WHERE id=$1", order["id"])
     await jobs.issue_tick()
+    assert calls == [("POST", "/eject-powerbank"), ("GET", f"/ejections/{order['id']}")]
     info = await service.info("alice", order["id"])
-    assert info["status"] == "active" and info["powerbank_id"] == issued["powerbank_id"]
-    assert len(world.banks) == banks_after_issuance
+    if station_received:
+        assert info["status"] == "active"
+        assert info["powerbank_id"] == world.operations[str(order["id"])]["powerbank_id"]
+    else:
+        assert str(order["id"]) not in world.operations
+        assert info["status"] == "failed" and info["powerbank_id"] is None

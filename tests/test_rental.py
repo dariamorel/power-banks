@@ -70,9 +70,10 @@ async def test_expired_offer_rejected_atomically(system):
         await c.execute(
             "UPDATE offers SET expires_at=now()-interval '1 second' WHERE id=$1", UUID(offer["id"])
         )
+    w.offline.add("stations")
     with pytest.raises(Problem) as error:
         await s.start("alice", UUID(offer["id"]))
-    assert error.value.code == "OFFER_EXPIRED"
+    assert error.value.status == 410 and error.value.code == "OFFER_EXPIRED"
 
 
 async def test_return_final_settlement_and_duplicate_callbacks(system):

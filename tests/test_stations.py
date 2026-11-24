@@ -50,7 +50,7 @@ def test_repeated_ejection_survives_application_restart(tmp_path, monkeypatch):
     with TestClient(module.app) as restarted:
         second = restarted.post("/eject-powerbank", json=body, headers=headers).json()
         assert first == second
-        assert restarted.get("/operations/order-one", headers=headers).json() == first
+        assert restarted.get("/ejections/order-one", headers=headers).json() == first
         slots = restarted.get("/station-data", params={"id": "one"}).json()["slots"]
         assert sum(s["empty"] for s in slots) == 1
 

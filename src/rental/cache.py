@@ -29,3 +29,9 @@ class FreshLRU(Generic[T]):
             while len(self.items) > self.capacity:
                 self.items.popitem(last=False)
             return value
+
+    async def refresh(self, key: str, fetch: Callable[[str], Awaitable[T]]) -> None:
+        async with self.lock:
+            if key in self.items:
+                value = await fetch(key)
+                self.items[key] = (self.clock(), value)

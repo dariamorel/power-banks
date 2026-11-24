@@ -156,7 +156,7 @@ async def test_manual_pay_queues_during_global_pause_and_resumes_after_recovery(
     assert (await service.info("alice", order["id"]))["paid_amount"] == 10
 
 
-async def test_manual_payment_includes_unbilled_accrual_without_waiting_for_period(system):
+async def test_manual_payment_leaves_unbilled_accrual_for_the_next_billing_period(system):
     service, jobs, _ = system
     from test_rental import active
 
@@ -166,7 +166,12 @@ async def test_manual_payment_includes_unbilled_accrual_without_waiting_for_peri
             "UPDATE orders SET started_at=now()-interval '10 seconds' WHERE id=$1", order["id"]
         )
     reply = await service.pay_debt("alice", "manual")
-    assert len(reply["operations"]) == 1 and reply["operations"][0]["amount"] == 10
+    assert reply["operations"] == []
+    await jobs.tick()
+    assert not jobs.messages
+    assert (await service.info("alice", order["id"]))["paid_amount"] == 0
+    async with service.pool.acquire() as c:
+        await c.execute("UPDATE orders SET next_charge_at=now() WHERE id=$1", order["id"])
     await jobs.tick()
     commands = await deliver(service, jobs)
     assert len(commands) == 1 and commands[0]["command"] == "charge_payment"

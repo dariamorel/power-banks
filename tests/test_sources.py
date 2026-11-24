@@ -77,3 +77,41 @@ async def test_lru_evicts_least_recent_key():
     for key in ["a", "b", "a", "c"]:
         await cache.get(key, 10, fetch)
     assert list(cache.items) == ["a", "c"]
+
+
+async def test_warm_offers_do_not_rewrite_source_snapshots(system):
+    service, _, _ = system
+    await service.create_offer("one", "station", "first")
+    queries = [
+        "SELECT key,xmin::text FROM configs ORDER BY key",
+        "SELECT id,xmin::text FROM tariffs ORDER BY id",
+    ]
+    before = [await service.pool.fetch(q) for q in queries]
+    assert all(before)
+    await service.create_offer("two", "station", "second")
+    assert before == [await service.pool.fetch(q) for q in queries]
+
+
+async def test_background_refresh_updates_cached_tariff_without_an_offer(system, monkeypatch):
+    service, _, world = system
+    sources = service.sources
+    original = sources.request
+    await sources.tariff("t", 600)
+
+    async def changed(*args, **kwargs):
+        value = await original(*args, **kwargs)
+        return value | {"price_per_hour": 5000}
+
+    monkeypatch.setattr(sources, "request", changed)
+    await sources.refresh_tariffs()
+    world.offline.add("tariffs")
+    assert (await sources.tariff("t", 600))["price_per_hour"] == 5000
+    saved = await service.pool.fetchrow(
+        "SELECT price_per_hour,fetched_at FROM tariffs WHERE id='t'"
+    )
+    await sources.refresh_tariffs()
+    assert (
+        await service.pool.fetchrow("SELECT price_per_hour,fetched_at FROM tariffs WHERE id='t'")
+        == saved
+    )
+    assert saved["price_per_hour"] == 5000

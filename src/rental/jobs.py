@@ -3,12 +3,12 @@
 import asyncio
 import json
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
 from time import monotonic
 
 import aio_pika
 
-from rental.domain import accrued, debt_limit_at, operation_id
+from rental.domain import debt_limit_at, operation_id
 from rental.payment_failures import failure_category
 from rental.service import utcnow
 from rental.sources import SourceUnavailable
@@ -76,27 +76,57 @@ class Jobs:
     async def issue_tick(self):
         cfg = await self.service.sources.config()
         async with self.service.pool.acquire() as c:
-            ids = await c.fetch(
-                "SELECT id FROM orders WHERE status='starting' ORDER BY updated_at LIMIT 100"
+            # Commit the claim before talking to the station. A restart recovers by order ID.
+            rows = await c.fetch(
+                """WITH ready AS (
+                    SELECT o.id,o.issue_check_at IS NOT NULL AS recover FROM orders o
+                    JOIN charges h ON h.order_id=o.id AND h.kind='hold'
+                    WHERE o.status='starting' AND (o.issue_check_at<=now() OR
+                        (o.issue_check_at IS NULL AND (h.status='succeeded' OR
+                        ((h.status='pending' OR h.failure_category='temporary')
+                        AND o.created_at+$1::interval<=now()))))
+                    ORDER BY o.updated_at LIMIT 100 FOR UPDATE OF o SKIP LOCKED)
+                UPDATE orders o SET issue_check_at=clock_timestamp()+$2::interval
+                FROM ready WHERE o.id=ready.id RETURNING o.id,o.issue_check_at,ready.recover""",
+                timedelta(seconds=cfg["reserve_wait"]),
+                timedelta(seconds=self.service.sources.settings.timeout_seconds),
             )
-        await self._batch(ids, cfg, self.issue)
+        claims = {row["id"]: row for row in rows}
+
+        async def issue_claimed(c, order, cfg):
+            claim = claims[order["id"]]
+            if order["status"] == "starting" and order["issue_check_at"] == claim["issue_check_at"]:
+                await self.issue(c, order, cfg, recover=claim["recover"])
+
+        await self._batch(rows, cfg, issue_claimed)
 
     async def billing_tick(self):
         cfg = await self.service.sources.config()
         async with self.service.pool.acquire() as c:
-            ids = await c.fetch("""SELECT id FROM orders o WHERE settled_at IS NULL AND
-                (status IN ('closed','bought_out','failed') OR
-                 (status='active' AND (next_charge_at<=now() OR buyout_at<=now() OR EXISTS(
-                     SELECT 1 FROM charges ch WHERE ch.order_id=o.id AND ch.status='failed'
-                     AND ch.next_retry_at<=now() AND ch.failure_category!='insufficient_funds'))))
+            ids = await c.fetch("""SELECT id FROM orders o WHERE settled_at IS NULL AND (
+                (status='active' AND (next_charge_at<=now() OR buyout_at<=now())) OR
+                EXISTS (SELECT 1 FROM charges ch WHERE ch.order_id=o.id AND ch.status='failed'
+                    AND ch.next_retry_at<=now() AND ch.failure_category='temporary'
+                    AND (ch.kind!='final' OR o.status='active')) OR
+                (status IN ('closed','bought_out') AND next_debt_retry_at<=now() AND
+                    (SELECT ch.status='failed' AND ch.failure_category IN ('insufficient_funds','temporary')
+                            AND (ch.next_retry_at IS NULL OR ch.next_retry_at<=now())
+                     FROM charges ch WHERE ch.order_id=o.id AND ch.kind='final'
+                     AND ch.status IN ('pending','failed') ORDER BY ch.created_at,ch.id LIMIT 1)) OR
+                (status IN ('closed','bought_out','failed') AND NOT EXISTS (
+                    SELECT 1 FROM charges ch WHERE ch.order_id=o.id AND
+                    (ch.status='pending' OR (ch.status='failed' AND ch.kind!='hold')))))
                 ORDER BY updated_at LIMIT 500""")
         await self._batch(ids, cfg, self.process)
 
     async def dispatch_tick(self):
         cfg = await self.service.sources.config()
         async with self.service.pool.acquire() as c:
-            ids = await c.fetch("""SELECT o.id FROM orders o WHERE EXISTS(
-                SELECT 1 FROM charges WHERE order_id=o.id AND status='pending' AND published_at IS NULL)
+            ids = await c.fetch("""SELECT o.id FROM charges ch JOIN orders o ON o.id=ch.order_id
+                WHERE ch.status='pending' AND ch.published_at IS NULL AND NOT EXISTS (
+                    SELECT 1 FROM charges prev WHERE prev.order_id=ch.order_id
+                    AND (prev.status='pending' OR (prev.status='failed' AND prev.kind='final'))
+                    AND (prev.created_at,prev.id)<(ch.created_at,ch.id))
                 ORDER BY o.updated_at LIMIT 100""")
         await self._batch(ids, cfg, self.dispatch)
 
@@ -146,7 +176,7 @@ class Jobs:
                     continue
                 try:
                     result = await self.service.sources.request(
-                        "payments", "GET", f"/operations/{operation_id(charge)}"
+                        "payments", "GET", f"/payment-operations/{operation_id(charge)}"
                     )
                     if result.get("operation_id") != operation_id(charge) or result.get(
                         "status"
@@ -193,33 +223,29 @@ class Jobs:
         await self.billing_tick()
         await self.dispatch_tick()
 
-    async def issue(self, c, order, cfg):
-        now = utcnow()
-        hold = await c.fetchrow(
-            "SELECT * FROM charges WHERE order_id=$1 AND kind='hold'", order["id"]
-        )
-        if order["status"] == "starting" and (
-            hold["status"] == "succeeded"
-            or (
-                (hold["status"] == "pending" or hold.get("failure_category") == "temporary")
-                and (now - order["created_at"]).total_seconds() >= cfg["reserve_wait"]
-            )
-        ):
-            # Recover an already completed issuance before applying a changed debt limit.
+    async def issue(self, c, order, cfg, *, recover):
+        result = None
+        if recover:
             try:
                 result = await self.service.sources.request(
-                    "stations", "GET", f"/operations/{order['id']}"
+                    "stations", "GET", f"/ejections/{order['id']}"
                 )
             except SourceUnavailable as exc:
                 if exc.status_code != 404:
-                    raise  # Unknown issuance outcome is not a reason to cancel the rental.
-                await self.service.lock_user(c, order["user_id"])
-                if await self.service._debt(c, order["user_id"]) >= cfg["max_debt_for_new_order"]:
-                    await c.execute("UPDATE orders SET status='failed' WHERE id=$1", order["id"])
-                    order["status"] = "failed"
-                    await self.service.reconcile_closed(c, order)
-                    log.warning("rental_issue_blocked_by_debt order_id=%s", order["id"])
-                    return
+                    raise
+        if result is None:
+            await self.service.lock_user(c, order["user_id"])
+            refused = await c.fetchval(
+                """SELECT 1 FROM charges WHERE order_id=$1 AND kind='hold' AND status='failed'
+                AND failure_category IS DISTINCT FROM 'temporary'""",
+                order["id"],
+            )
+            if (
+                refused
+                or await self.service._debt(c, order["user_id"]) >= cfg["max_debt_for_new_order"]
+            ):
+                result = {"status": "failed"}
+            else:
                 result = await self.service.sources.request(
                     "stations",
                     "POST",
@@ -229,67 +255,37 @@ class Jobs:
                         "station_id": order["start_station_id"],
                     },
                 )
-            if result["status"] == "succeeded":
-                from datetime import datetime
-
-                started = datetime.fromisoformat(result["issued_at"])
-                order.update(started_at=started, status="active")
-                deadline = debt_limit_at(order, await self.service.net_paid(c, order["id"]))
-                await c.execute(
-                    """UPDATE orders SET status='active',powerbank_id=$2,started_at=$3,
-                    next_charge_at=$4,buyout_at=$5 WHERE id=$1""",
-                    order["id"],
-                    result["powerbank_id"],
-                    started,
-                    started + timedelta(seconds=cfg["billing_period"]),
-                    deadline,
-                )
-                order.update(
-                    status="active",
-                    powerbank_id=result["powerbank_id"],
-                    started_at=started,
-                    next_charge_at=started + timedelta(seconds=cfg["billing_period"]),
-                    buyout_at=deadline,
-                )
-                await c.execute(
-                    """INSERT INTO powerbanks(id,station_id,status) VALUES($1,$2,'rented')
-                    ON CONFLICT(id) DO UPDATE SET station_id=$2,status='rented',updated_at=now()""",
-                    result["powerbank_id"],
-                    order["start_station_id"],
-                )
-            elif result["status"] == "failed":
-                await c.execute("UPDATE orders SET status='failed' WHERE id=$1", order["id"])
-                order["status"] = "failed"
+        if result["status"] == "succeeded":
+            started = datetime.fromisoformat(result["issued_at"])
+            order.update(started_at=started, status="active")
+            deadline = debt_limit_at(order, await self.service.net_paid(c, order["id"]))
+            await c.execute(
+                """UPDATE orders SET status='active',powerbank_id=$2,started_at=$3,
+                next_charge_at=$4,buyout_at=$5,issue_check_at=NULL WHERE id=$1""",
+                order["id"],
+                result["powerbank_id"],
+                started,
+                started + timedelta(seconds=cfg["billing_period"]),
+                deadline,
+            )
+            await c.execute(
+                """INSERT INTO powerbanks(id,station_id,status) VALUES($1,$2,'rented')
+                ON CONFLICT(id) DO UPDATE SET station_id=$2,status='rented',updated_at=now()""",
+                result["powerbank_id"],
+                order["start_station_id"],
+            )
+        elif result["status"] == "failed":
+            await c.execute(
+                "UPDATE orders SET status='failed',issue_check_at=NULL WHERE id=$1", order["id"]
+            )
+            await self.service.reconcile_closed(c, order | {"status": "failed"})
 
     async def process(self, c, order, cfg):
         now = utcnow()
         if order["status"] == "active":
             paid = await self.service.net_paid(c, order["id"])
-            amount = accrued(order, now, paid)
-            deadline = debt_limit_at(order, paid)
-            await c.execute(
-                "UPDATE orders SET accrued_amount=$2,buyout_at=$3 WHERE id=$1",
-                order["id"],
-                amount,
-                deadline,
-            )
-            order["accrued_amount"] = amount
-            if amount - paid >= order["buyout_limit"]:
-                await c.execute(
-                    """UPDATE orders SET status='bought_out',bought_out=true,
-                    finished_at=$2,total_amount=$3,next_charge_at=NULL,
-                    next_debt_retry_at=COALESCE(next_debt_retry_at,$4) WHERE id=$1""",
-                    order["id"],
-                    deadline,
-                    amount,
-                    now + timedelta(seconds=cfg["closed_debt_retry_interval"]),
-                )
-                await c.execute(
-                    "UPDATE powerbanks SET status='sold' WHERE id=$1", order["powerbank_id"]
-                )
-                order.update(status="bought_out", finished_at=deadline)
+            order = await self.service.record_accrual(c, order, now, cfg, paid)
             await self.service.update_debt(c, order["user_id"])
-        order = dict(await c.fetchrow("SELECT * FROM orders WHERE id=$1", order["id"]))
         if order["status"] in ("closed", "bought_out", "failed"):
             await self.service.reconcile_closed(c, order)
             if order["status"] != "failed":
@@ -409,7 +405,7 @@ class Jobs:
                 break
             await c.execute("UPDATE charges SET published_at=$2 WHERE id=$1", charge["id"], now)
 
-    async def _loop(self, action):
+    async def _loop(self, action, interval=0.25):
         while not self.closed:
             try:
                 await action()
@@ -417,10 +413,11 @@ class Jobs:
                 raise
             except Exception:
                 log.exception("scheduler_tick_failed")
-            await asyncio.sleep(0.25)
+            await asyncio.sleep(interval)
 
     async def run(self):
         async with asyncio.TaskGroup() as group:
+            group.create_task(self._loop(self.service.sources.refresh_tariffs, interval=600))
             for action in (
                 self.issue_tick,
                 self.billing_tick,

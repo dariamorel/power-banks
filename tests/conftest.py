@@ -64,7 +64,9 @@ class World:
                     "issued_at": utcnow().isoformat(),
                 }
             result = self.operations[op]
-        elif r.url.path.startswith("/operations/"):
+        elif (service == "stations" and r.url.path.startswith("/ejections/")) or (
+            service == "payments" and r.url.path.startswith("/payment-operations/")
+        ):
             op = r.url.path.split("/")[-1]
             if op not in self.operations:
                 return httpx.Response(404)
@@ -103,7 +105,7 @@ async def system(postgres_url, tmp_path, monkeypatch):
             window_started=now()""")
     world = World()
     async with httpx.AsyncClient(transport=httpx.MockTransport(world.respond)) as client:
-        service = RentalService(pool, Sources(Settings(), client))
+        service = RentalService(pool, Sources(Settings(), client, pool))
         jobs = MemoryDeliveryJobs(service)
         yield service, jobs, world
     await pool.close()

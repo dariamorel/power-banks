@@ -64,8 +64,13 @@ async def test_three_hourly_retries_then_manual_payment_and_new_offer(system, po
     try:
         restarted = RentalService(pool, service.sources)
         other_jobs = MemoryDeliveryJobs(restarted)
+        last_update = await pool.fetchval("SELECT updated_at FROM orders WHERE id=$1", order["id"])
         for _ in range(8):
             await other_jobs.tick()
+        assert (
+            await pool.fetchval("SELECT updated_at FROM orders WHERE id=$1", order["id"])
+            == last_update
+        )
         assert other_jobs.messages == [] and await used(restarted, order) == 3
         with provider.state() as data:
             data["balances"]["alice"] = 100

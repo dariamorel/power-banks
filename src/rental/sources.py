@@ -123,16 +123,14 @@ class Sources:
                         raise ValueError("max_debt_for_new_order must be integer kopecks")
                     if type(merged["max_debt_R"]) is not int:
                         raise ValueError("max_debt_R must be integer kopecks")
-                    self._config = merged
                     if self.pool:
-                        async with self.pool.acquire() as c, c.transaction():
-                            for name, value in merged.items():
-                                await c.execute(
-                                    """INSERT INTO configs VALUES($1,$2::jsonb,now())
-                                    ON CONFLICT(key) DO UPDATE SET value=$2::jsonb,updated_at=now()""",
-                                    name,
-                                    json.dumps(value),
-                                )
+                        await self.pool.executemany(
+                            """INSERT INTO configs VALUES($1,$2::jsonb,now())
+                            ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=now()
+                            WHERE configs.value IS DISTINCT FROM EXCLUDED.value""",
+                            [(name, json.dumps(value)) for name, value in merged.items()],
+                        )
+                    self._config = merged
                 except (SourceUnavailable, ValueError, TypeError):
                     pass  # Config alone may use the last valid value, even after one minute.
                 self._config_at = monotonic()
@@ -153,10 +151,34 @@ class Sources:
                 "pricing_mode": "greedy",
             }
 
+    async def fetch_tariff(self, tariff_id):
+        value = await self.request("tariffs", "GET", "/tariff", params={"id": tariff_id})
+        if self.pool:
+            await self.pool.execute(
+                """INSERT INTO tariffs(id,price_per_hour,free_period_min,default_deposit,fetched_at)
+                VALUES($1,$2,$3,$4,$5) ON CONFLICT(id) DO UPDATE SET
+                price_per_hour=EXCLUDED.price_per_hour,free_period_min=EXCLUDED.free_period_min,
+                default_deposit=EXCLUDED.default_deposit,fetched_at=EXCLUDED.fetched_at
+                WHERE tariffs.fetched_at < EXCLUDED.fetched_at""",
+                tariff_id,
+                value["price_per_hour"],
+                value["free_period_min"],
+                value["default_deposit"],
+                value["fetched_at"],
+            )
+        return value
+
+    async def refresh_tariffs(self):
+        for tariff_id in list(self.tariffs.items):
+            try:
+                await self.tariffs.refresh(tariff_id, self.fetch_tariff)
+            except SourceUnavailable:
+                continue  # Keep the original expiry for this tariff.
+
     async def tariff(self, tariff_id: str, ttl: float):
         async def fetch():
             try:
-                return await self.request("tariffs", "GET", "/tariff", params={"id": tariff_id})
+                return await self.fetch_tariff(tariff_id)
             except SourceUnavailable:
                 if self.pool:
                     async with self.pool.acquire() as c:

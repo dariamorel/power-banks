@@ -3,11 +3,13 @@
 import asyncio
 from uuid import UUID
 
+import httpx
 import pytest
 from conftest import MemoryDeliveryJobs
 from test_rental import accepted, active, age, deliver
 
 from adjacent import app as mock
+from adjacent.payments import app as payments_api
 from adjacent.payments import execute
 from rental.payment_control import PaymentControl
 
@@ -297,3 +299,18 @@ async def test_callback_outage_pauses_whole_batch_instead_of_hammering_backend(
     with mock.state() as data:
         assert data["callback_next_at"] > payments.time.time()
         assert all(not op["delivered"] for op in data["operations"].values())
+
+
+async def test_missing_callback_reads_actual_payments_endpoint(system, monkeypatch):
+    service, jobs, _ = system
+    await accepted(service)
+    await jobs.dispatch_tick()
+    command = jobs.messages.pop()
+    execute(command)
+    await due_checks(service)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=payments_api)) as client:
+        monkeypatch.setattr(service.sources, "client", client)
+        await jobs.reconcile_tick()
+    charge = await service.pool.fetchrow("SELECT status,attempts FROM charges WHERE kind='hold'")
+    assert charge["status"] == "succeeded" and charge["attempts"] == 1
+    assert not jobs.messages

@@ -146,7 +146,10 @@ async def test_return_after_total_cost_exceeds_R_still_closes_normally(system, m
     assert final["debt"] == 0
 
 
-async def test_delayed_payment_result_postpones_buyout_without_second_debit(system, monkeypatch):
+@pytest.mark.parametrize("scheduler_first", [False, True])
+async def test_delayed_payment_result_reduces_debt_without_reopening_buyout(
+    system, monkeypatch, scheduler_first
+):
     service, jobs, world = system
     world.config["max_debt_R"] = 1000
     order = await active(service, jobs)
@@ -154,14 +157,16 @@ async def test_delayed_payment_result_postpones_buyout_without_second_debit(syst
     await elapsed(service, order, now, 900)
     await jobs.tick()
     command = jobs.messages.pop()
-    result = execute(command)
     await elapsed(service, order, now, 1200)
+    if scheduler_first:
+        await jobs.billing_tick()
+    result = execute(command)
     await service.payment_result(result)
     await service.payment_result(result)
     await jobs.tick()
     info = await service.info("alice", order["id"])
-    assert info["status"] == "active" and info["paid_amount"] == 900
-    assert info["accrued_amount"] == 1200 and info["debt"] == 300
+    assert info["status"] == "bought_out" and info["paid_amount"] == 900
+    assert info["accrued_amount"] == info["total_amount"] == 1000 and info["debt"] == 100
     async with service.pool.acquire() as c:
         assert (
             await c.fetchval(
