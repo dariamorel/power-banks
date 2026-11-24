@@ -127,3 +127,23 @@ async def test_recover_real_station_issue_after_lost_response(
     else:
         assert str(order["id"]) not in world.operations
         assert info["status"] == "failed" and info["powerbank_id"] is None
+
+
+async def test_legacy_starting_order_waits_for_deposit_after_station_reports_no_ejection(system):
+    from test_rental import accepted
+
+    service, jobs, world = system
+    world.config["reserve_wait"] = 600
+    order = await accepted(service)
+    # Migration 007 marks old starting orders for a one-time station lookup.
+    await service.pool.execute("UPDATE orders SET issue_check_at=now() WHERE id=$1", order["id"])
+    await jobs.issue_tick()
+    assert not world.operations
+    assert (
+        await service.pool.fetchval("SELECT status FROM orders WHERE id=$1", order["id"])
+        == "starting"
+    )
+    await jobs.dispatch_tick()
+    await deliver(service, jobs)
+    await jobs.issue_tick()
+    assert (await service.info("alice", order["id"]))["status"] == "active"

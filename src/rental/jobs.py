@@ -235,11 +235,19 @@ class Jobs:
                     raise
         if result is None:
             await self.service.lock_user(c, order["user_id"])
-            refused = await c.fetchval(
-                """SELECT 1 FROM charges WHERE order_id=$1 AND kind='hold' AND status='failed'
-                AND failure_category IS DISTINCT FROM 'temporary'""",
+            hold = await c.fetchrow(
+                "SELECT status,failure_category FROM charges WHERE order_id=$1 AND kind='hold'",
                 order["id"],
             )
+            refused = hold["status"] == "failed" and hold["failure_category"] != "temporary"
+            if (
+                not refused
+                and hold["status"] != "succeeded"
+                and (utcnow() - order["created_at"]).total_seconds() < cfg["reserve_wait"]
+            ):
+                # A pre-upgrade order may never have sent an issuance request.
+                await c.execute("UPDATE orders SET issue_check_at=NULL WHERE id=$1", order["id"])
+                return
             if (
                 refused
                 or await self.service._debt(c, order["user_id"]) >= cfg["max_debt_for_new_order"]
