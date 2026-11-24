@@ -76,7 +76,7 @@
 | -------- | ----------------------------- | --------------------------------------------------------------------- | ------------------------------------------------------------ | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `GET`    | `/v1/stations/{stationId}`    | инфо о станции: слоты, доступно ПБ                                    | stations                                                     | -               | 200 / 503 STATION_UNAVAILABLE / 404 STATION_NOT_FOUND                                                                                                                                               |
 | `POST` | `/v1/stations/{station_id}/returns` | stations сообщает backend о возврате: `powerbank_id`, `returned_at` | нет | повтор возврата не меняет итог | 200 / 400 BAD_REQUEST / 404 POWERBANK_NOT_FOUND |
-| `POST`   | `/v1/offers`                  | создать оффер                                                         | stations, tariffs (кэш), users (фолбэк), configs (кэш)       | offerId         | 201 / 409 ALREADY_HAS_ACTIVE_RENTAL / 404 STATION_NOT_FOUND / 503 STATION_UNAVAILABLE / 503 TARIFF_UNAVAILABLE                                                              |
+| `POST`   | `/v1/offers`                  | создать оффер                                                         | stations, tariffs (кэш), users (фолбэк), configs (кэш)       | Idempotency-Key         | 201 / 409 ALREADY_HAS_ACTIVE_RENTAL / 404 STATION_NOT_FOUND / 503 STATION_UNAVAILABLE / 503 TARIFF_UNAVAILABLE                                                              |
 | `GET`    | `/v1/offers/{offerId}`        | проверить оффер на актуальность перед подтверждением                  | нет                                                          | -               | 200 / 410 OFFER_EXPIRED                                                                                                                                                     |
 | `DELETE` | `/v1/offers/{offerId}`        | отменить оффер                                                        | нет                                                          | offerId         | 204                                                                                                                                                                         |
 | `POST`   | `/v1/offers/{offerId}/orders` | начать аренду                                                         | payments (резерв залога через очередь), stations (выдать ПБ) | offerId         | 201 (+ `payment_status: deferred`, если payments недоступен) / 409 OFFER_ALREADY_USED / 410 OFFER_EXPIRED / 402 PAYMENT_FAILED / 503 NO_POWERBANK / 503 STATION_UNAVAILABLE |
@@ -117,7 +117,8 @@ stations, tariffs, users, configs - внешние источники истин
 
 | Операции в аренде ПБ | Естественный ключ | Что происходит при повторе |
 | --- | --- | --- |
-| Создание оффера | частичный UNIQUE по `user_id` с условием `status = 'active'` | второй оффер не создаётся, ответ 409 ALREADY_HAS_ACTIVE_OFFER |
+| Создание оффера | Idempotency-Key + user_id |  тот же
+  ключ и другая станция дают 409 IDEMPOTENCY_CONFLICT |
 | Потребление оффера | `UPDATE offers ... WHERE status='active' RETURNING` | оффер потребляется ровно один раз, второй запрос получает 409 OFFER_ALREADY_USED или 410 OFFER_EXPIRED |
 | Старт аренды | `orders.offer_id` UNIQUE | второй заказ по тому же офферу не может быть создан |
 | Отмена оффера | статус оффера | если оффер уже отменен или истек, эффекта нет |
@@ -246,6 +247,8 @@ Callback и ответ резервного GET с тем же `operation_id` у
 
 **Расширение команды 8 (обязательно для нашей команды)**
 
+Для регулярных платежей вовремя аренды повербанка был добавлен отдельный планировщик - повторяющаяся проверка внутри основного процесса о том, не пора ли списать деньги или повторить отказ. Планировщик запускается со стартом основного процесса сервиса.
+
 1. Во время аренды планировщик находит `orders.next_charge_at` и отправляет `charge_payment` за период.
 2. Неоплаченная стоимость становится долгом; планировщик повторяет по `charges.next_retry_at`.
 3. При возврате сначала выясняем результат незавершённого списания, затем списываем остаток с учётом прошлых оплат. Операции одной аренды выполняются последовательно.
@@ -287,8 +290,14 @@ Callback и ответ резервного GET с тем же `operation_id` у
 
 
 ## Итоговый стек технологий
-
-...
+- **Язык:** Python;
+- **Http запросы:** FastAPI, Uvicorn;
+- **БД:** PostgreSQL;
+- **Очередь:** RabbitMQ;
+- **Метрики:** Prometheus;
+- **Идентификация:** HMAC-токен;
+- **Сборка и запуск:** Docker, Docker Compose, uv;
+- **Тесты:** pytest.
 
 ## Железо под указанный стек
 
