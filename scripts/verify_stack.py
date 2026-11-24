@@ -287,25 +287,11 @@ async def run(args):
             await check("users greedy fallback", fallback)
 
             async def overload():
-                await request(8101, "PUT", "/internal/faults", json={"delay_ms": 500})
-                headers = {"Authorization": "Bearer " + issue(prefix, secret)}
-                responses = await asyncio.gather(
-                    *(
-                        client.get(endpoint(8000, "/v1/stations/some-station-id"), headers=headers)
-                        for _ in range(390)
-                    )
+                # The request limit and its Prometheus counter belong to one backend process.
+                probe = Path(__file__).with_name("check_overload.py").read_text()
+                return json.loads(
+                    await compose("exec", "-T", "--index", "1", "backend", "python", "-c", probe)
                 )
-                statuses = {
-                    code: sum(r.status_code == code for r in responses) for code in (200, 429, 503)
-                }
-                assert statuses[429] > 0 and sum(statuses.values()) == 390, statuses
-                assert all(
-                    r.headers.get("retry-after") == "1" for r in responses if r.status_code == 429
-                )
-                await fault(8101, False)
-                metrics = await client.get(endpoint(8000, "/metrics"))
-                assert 'route="overloaded",status="429"' in metrics.text
-                return statuses
 
             await check("bounded HTTP concurrency returns observable 429", overload)
 
