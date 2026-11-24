@@ -22,6 +22,7 @@ def test_cached_state_rolls_back_and_detects_other_writer(tmp_path, monkeypatch)
 
 
 def test_returns_in_reverse_order_preserve_other_rented_powerbanks(tmp_path, monkeypatch):
+    monkeypatch.setattr(module.app.state, "return_client", httpx, raising=False)
     monkeypatch.setattr(module, "STATE", tmp_path / "state.json")
     monkeypatch.setattr(module, "ROLE", "stations")
     monkeypatch.setattr(

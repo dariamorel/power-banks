@@ -71,11 +71,11 @@ async def metrics_and_limit(request: Request, call_next):
         active -= 1
 
 
-def service(request: Request):
+async def service(request: Request):
     return request.app.state.service
 
 
-def identity(authorization: str = Header(default="")):
+async def identity(authorization: str = Header(default="")):
     try:
         scheme, token = authorization.split(" ", 1)
         if scheme != "Bearer":
@@ -85,7 +85,7 @@ def identity(authorization: str = Header(default="")):
         raise Problem(401, "INVALID_TOKEN") from None
 
 
-def internal(x_service_token: str = Header(default="")):
+async def internal(x_service_token: str = Header(default="")):
     if not hmac.compare_digest(x_service_token, settings.service_token):
         raise Problem(401, "INVALID_SERVICE_TOKEN")
 

@@ -21,6 +21,7 @@ async def drain(s, j):
 
 
 def test_one_return_cannot_delete_another_undelivered_return(tmp_path, monkeypatch):
+    monkeypatch.setattr(stations.app.state, "return_client", httpx, raising=False)
     monkeypatch.setattr(stations, "STATE", tmp_path / "stations.json")
     monkeypatch.setattr(stations, "ROLE", "stations")
     for i in range(20):

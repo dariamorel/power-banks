@@ -14,6 +14,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 
+import httpx
 import orjson
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
@@ -43,12 +44,18 @@ async def lifespan(app):
                 raise
             await asyncio.sleep(1)
 
-    task = asyncio.create_task(replay_returns()) if ROLE == "stations" else None
-    yield
-    if task:
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
+    if ROLE != "stations":
+        yield
+        return
+    with httpx.Client(timeout=3) as client:
+        app.state.return_client = client
+        task = asyncio.create_task(replay_returns())
+        try:
+            yield
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
 
 
 app = FastAPI(title=f"Powerbank {os.getenv('ROLE', 'stations')} mock", lifespan=lifespan)
@@ -285,8 +292,6 @@ class ReturnBank(BaseModel):
 @app.post("/internal/return-powerbank")
 def return_bank(body: ReturnBank, x_service_token: str = Header(default="")):
     """Emulator's physical return event. Retry sends the same physical timestamp."""
-    import httpx
-
     authorize(x_service_token)
     require("stations")
     with state() as data:
@@ -311,7 +316,7 @@ def return_bank(body: ReturnBank, x_service_token: str = Header(default="")):
         if event.get("delivered"):
             return event["result"]
         event = deepcopy(event)
-    response = httpx.post(
+    response = app.state.return_client.post(
         os.getenv("BACKEND_URL", "http://localhost:8000")
         + f"/v1/stations/{event['station_id']}/returns",
         json={"powerbank_id": body.powerbank_id, "returned_at": event["returned_at"]},

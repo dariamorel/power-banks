@@ -119,6 +119,7 @@ async def run(args):
                 "start", "POST", args.backend + f"/v1/offers/{offer['id']}/orders", headers=headers
             )
             deadline = time.monotonic() + args.settle_timeout
+            poll_delay = 0.25
             while True:
                 info = await call(
                     "status", "GET", args.backend + f"/v1/orders/{order['id']}", headers=headers
@@ -127,7 +128,8 @@ async def run(args):
                     break
                 if info["status"] == "failed" or time.monotonic() > deadline:
                     raise RuntimeError("issuance failed or timed out")
-                await asyncio.sleep(0.1)
+                await asyncio.sleep(poll_delay)
+                poll_delay = min(1.0, poll_delay * 2)
             samples["issuance_total"].append((time.monotonic() - issuance_begin) * 1000)
             if debt_mode:
                 while True:
@@ -194,7 +196,8 @@ async def run(args):
                 headers={"X-Service-Token": service_token},
                 json={"station_id": station, "powerbank_id": info["powerbank_id"]},
             )
-            # Wait for actual settlement, not just the return HTTP acknowledgement.
+            # Wait for settlement without polling at the rate of the user-facing views.
+            poll_delay = 0.25
             while True:
                 final = await call(
                     "final", "GET", args.backend + f"/v1/orders/{order['id']}", headers=headers
@@ -203,7 +206,8 @@ async def run(args):
                     break
                 if time.monotonic() > deadline:
                     raise RuntimeError("settlement timed out")
-                await asyncio.sleep(0.1)
+                await asyncio.sleep(poll_delay)
+                poll_delay = min(1.0, poll_delay * 2)
             totals["completed_rentals"] += 1
 
         if args.debt_scenario:

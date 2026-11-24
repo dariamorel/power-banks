@@ -274,56 +274,61 @@ class RentalService:
             return dict(order)
 
     async def info(self, user, order_id=None):
+        if order_id:
+            condition = "o.user_id=$1 AND o.id=$2"
+            args = (user, order_id)
+        else:
+            condition = "o.user_id=$1 AND o.status IN ('starting','active')"
+            args = (user,)
         async with self.pool.acquire() as c:
+            row = await c.fetchrow(
+                f"""SELECT o.*, p.paid, p.failure, p.pending_final
+                FROM orders o CROSS JOIN LATERAL (
+                  SELECT COALESCE(sum(CASE kind WHEN 'final' THEN amount
+                           WHEN 'compensation' THEN -amount END)
+                           FILTER (WHERE status='succeeded'), 0)::bigint AS paid,
+                         (array_agg(failure_reason ORDER BY created_at DESC)
+                           FILTER (WHERE status='failed' AND failure_category='permanent'
+                                   AND kind!='hold'))[1] AS failure,
+                         bool_or(kind='final' AND status='pending') AS pending_final
+                  FROM charges WHERE order_id=o.id
+                ) p WHERE {condition}""",
+                *args,
+            )
+        if not row:
             if order_id:
-                row = await c.fetchrow(
-                    "SELECT * FROM orders WHERE id=$1 AND user_id=$2", order_id, user
-                )
-            else:
-                row = await c.fetchrow(
-                    "SELECT * FROM orders WHERE user_id=$1 AND status IN ('starting','active')",
-                    user,
-                )
-            if not row:
-                if order_id:
-                    raise Problem(404, "ORDER_NOT_FOUND")
-                return None
-            row = dict(row)
-            paid = await self.net_paid(c, row["id"])
-            failure = await c.fetchval(
-                """SELECT failure_reason FROM charges WHERE order_id=$1 AND status='failed'
-                AND failure_category='permanent' AND kind!='hold'
-                ORDER BY created_at DESC LIMIT 1""",
-                row["id"],
+                raise Problem(404, "ORDER_NOT_FOUND")
+            return None
+        row = dict(row)
+        paid = row.pop("paid")
+        failure = row.pop("failure")
+        pending_final = row.pop("pending_final")
+        payment_status = (
+            "settled" if row["settled_at"] else "requires_attention" if failure else "pending"
+        )
+        now = utcnow()
+        amount = accrued(row, now, paid)
+        if (
+            payment_status == "pending"
+            and row["status"] in ("closed", "bought_out")
+            and row["debt_retry_count"] > 0
+            and row["next_debt_retry_at"] is None
+            and amount > paid
+            and not pending_final
+        ):
+            payment_status = "awaiting_manual_payment"
+        return row | {
+            "accrued_amount": amount,
+            "paid_amount": paid,
+            "payment_status": payment_status,
+            "payment_failure_reason": failure,
+            "debt": max(0, amount - paid),
+            "duration_seconds": max(
+                0, ((row["finished_at"] or now) - row["started_at"]).total_seconds()
             )
-            payment_status = (
-                "settled" if row["settled_at"] else "requires_attention" if failure else "pending"
-            )
-            amount = accrued(row, utcnow(), paid)
-            if (
-                payment_status == "pending"
-                and row["status"] in ("closed", "bought_out")
-                and row["debt_retry_count"] > 0
-                and row["next_debt_retry_at"] is None
-                and amount > paid
-                and not await c.fetchval(
-                    "SELECT 1 FROM charges WHERE order_id=$1 AND kind='final' AND status='pending'",
-                    row["id"],
-                )
-            ):
-                payment_status = "awaiting_manual_payment"
-            return row | {
-                "accrued_amount": amount,
-                "paid_amount": int(paid),
-                "payment_status": payment_status,
-                "payment_failure_reason": failure,
-                "debt": max(0, amount - int(paid)),
-                "duration_seconds": max(
-                    0, ((row["finished_at"] or utcnow()) - row["started_at"]).total_seconds()
-                )
-                if row["started_at"]
-                else 0,
-            }
+            if row["started_at"]
+            else 0,
+        }
 
     async def _debt(self, c, user):
         rows = await c.fetch(
