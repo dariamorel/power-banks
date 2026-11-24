@@ -89,7 +89,7 @@
 | --- | --- | --- |
 | `tariffs` | `trf_id` PK, `price_per_hour`, `fetched_at` | Тариф для оффера, если в памяти его нет и срок хранения ещё не истёк |
 | `configs` | `key` PK, `value jsonb`, `updated_at` | Последние настройки Config на случай отказа (NFR-07) |
-| `offers` | `offer_id` PK, `user_id`, `station_id`, `powerbank_id`, `tariff_id` FK, `price_per_hour`, `status(active/consumed/expired/cancelled)`, `created_at`, `expires_at` | Условия предложения, его статус и срок действия (FR-01–03) |
+| `offers` | `offer_id` PK, `user_id`, `station_id`, `tariff_id` FK, `price_per_hour`, `status(active/consumed/expired/cancelled)`, `created_at`, `expires_at` | Станция, условия и срок действия оффера (FR-01–03). Станция выбирает ПБ при выдаче, его ID сохраняется в заказе |
 | `orders` | Аренда, пользователь и ПБ, снимок цены и R, состояние (`starting/active/closed/failed/bought_out`), время выдачи и возврата, начисленная и итоговая стоимость, сроки списаний, число и срок повторов после завершения | История аренды, расчёт стоимости, расписание и лимит трёх повторов |
 | `charges` | Аренда, вид платежа, сумма, расчётный период, состояние, номер попытки, причина отказа, ID залога, сроки отправки и проверки; UNIQUE(`order_id`,`kind`,`period_key`) | Залог, списание, освобождение залога и возврат переплаты; результат обновляет ту же строку |
 | `debts` | `user_id` PK, `total_amount`, `updated_at` | Сводка долга пользователя. Актуальный долг для API и допуска к аренде считаем по арендам и успешным платежам |
