@@ -87,15 +87,15 @@
 
 | Таблица | Поля | Назначение |
 | --- | --- | --- |
-| `tariffs` | `id` PK, `price_per_hour`, `fetched_at` | Тариф для оффера, если в памяти его нет и срок хранения ещё не истёк |
+| `tariffs` | `id` PK, `price_per_hour`, `free_period_min`, `default_deposit`, `fetched_at` | Тариф для оффера, если в памяти его нет и срок хранения ещё не истёк |
 | `configs` | `key` PK, `value jsonb`, `updated_at` | Последние настройки Config на случай отказа (NFR-07) |
-| `offers` | `id` PK, `user_id`, `station_id`, `tariff_id` FK, `price_per_hour`, `status(active/consumed/expired/cancelled)`, `created_at`, `expires_at` | Станция, условия и срок действия оффера (FR-01–03). Станция выбирает ПБ при выдаче, его ID сохраняется в заказе |
-| `orders` | Аренда, пользователь и ПБ, снимок цены и R, состояние (`starting/active/closed/failed/bought_out`), время выдачи и возврата, начисленная и итоговая стоимость, сроки списаний, число и срок повторов после завершения | История аренды, расчёт стоимости, расписание и лимит трёх повторов |
-| `charges` | Аренда, вид платежа, сумма, расчётный период, состояние, номер попытки, причина отказа, ID залога, сроки отправки и проверки; UNIQUE(`order_id`,`kind`,`period_key`) | Залог, списание, освобождение залога и возврат переплаты; результат обновляет ту же строку |
+| `offers` | `id` PK, `user_id`, `station_id`, `tariff_id` FK, `price_per_hour`, `free_period_min`, `deposit`, `buyout_limit`, `status(active/consumed/expired/cancelled)`, `created_at`, `expires_at` | Станция, условия и срок действия оффера (FR-01–03). Станция выбирает ПБ при выдаче, его ID сохраняется в заказе |
+| `orders` | `id` PK, `user_id`, `offer_id` FK UNIQUE, `powerbank_id`, `start_station_id`, `finish_station_id`, `price_per_hour`, `free_period_min`, `deposit`, `buyout_limit`, `status(starting/active/closed/failed/bought_out)`, `created_at`, `started_at`, `finished_at`, `accrued_amount`, `total_amount`, `waived_amount`, `bought_out`, `buyout_at`, `next_charge_at`, `issue_check_at`, `return_awaits_payment`, `settled_at`, `debt_retry_count`, `next_debt_retry_at`, `updated_at` | История аренды, расчёт стоимости, расписание и лимит трёх повторов |
+| `charges` | `id` PK, `order_id` FK, `user_id`, `hold_id`, `kind(hold/final/refund/compensation)`, `amount`, `period_key`, `status(pending/succeeded/failed/cancelled/waived_pending)`, `attempts`, `failure_category`, `failure_reason`, `next_retry_at`, `next_check_at`, `published_at`, `dispatch_started_at`, `processed_at`, `post_return_retry`, `created_at`; UNIQUE(`order_id`,`kind`,`period_key`) | Залог, списание, освобождение залога и возврат переплаты; результат обновляет ту же строку |
 | `debts` | `user_id` PK, `total_amount`, `updated_at` | Сводка долга пользователя. Актуальный долг для API и допуска к аренде считаем по арендам и успешным платежам |
-| `idempotency_keys` | Пользователь, метод, ключ запроса, параметры, сохранённый ответ и срок хранения | Повтор создания оффера или ручной оплаты возвращает прежний ответ |
-| `payment_delivery_control` | Общая пауза Payments, срок пробной проверки и восстановления, счётчик обращений | Несколько экземпляров backend соблюдают один лимит и выполняют одну проверку восстановления |
-| `payment_outcome_windows` | Число успешных обращений и технических ошибок по секундам | По этим данным решаем, когда приостановить обращения к Payments. Старые записи удаляем |
+| `idempotency_keys` | `user_id`, `endpoint`, `key`, `request_hash`, `response_code`, `response_body jsonb`, `created_at`, `expires_at`; PK(`user_id`,`endpoint`,`key`) | Повтор создания оффера или ручной оплаты возвращает прежний ответ |
+| `payment_delivery_control` | `id` PK, `failures`, `generation`, `paused_until`, `probe_until`, `recovering_until`, `window_started`, `requests` | Несколько экземпляров backend соблюдают один лимит и выполняют одну проверку восстановления |
+| `payment_outcome_windows` | `bucket_start` PK, `successes`, `failures` | По этим данным решаем, когда приостановить обращения к Payments. Старые записи удаляем |
 
 Долг аренды = `max(0, начисленная стоимость − успешные списания + возвращённая переплата)`. Резерв залога в расчёт не входит.
 
