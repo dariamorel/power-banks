@@ -1,0 +1,52 @@
+{
+  "checks": [
+    {
+      "check": "stations outage blocks offer and start",
+      "passed": true,
+      "seconds": 0.114,
+      "details": null
+    },
+    {
+      "check": "users greedy fallback",
+      "passed": true,
+      "seconds": 0.045,
+      "details": {
+        "normal_free_minutes": 30,
+        "fallback_free_minutes": 5
+      }
+    },
+    {
+      "check": "tariffs fresh cache accepted and expired cache rejected",
+      "passed": true,
+      "seconds": 5.276,
+      "details": null
+    },
+    {
+      "check": "config persists across source outage and backend restart",
+      "passed": true,
+      "seconds": 1.15,
+      "details": {
+        "restored_offer_ttl_seconds": 4.0
+      }
+    },
+    {
+      "check": "payments outage allows rental and recovers debt",
+      "passed": true,
+      "seconds": 4.29,
+      "details": {
+        "issued_during_outage": true,
+        "debt_kopecks": 3
+      }
+    },
+    {
+      "check": "buyout at R stops accrual",
+      "passed": true,
+      "seconds": 5.252,
+      "details": {
+        "R_kopecks": 200,
+        "definition": "paid + debt of this rental"
+      }
+    }
+  ],
+  "all_passed": true
+}

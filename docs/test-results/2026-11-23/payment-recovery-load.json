@@ -1,0 +1,175 @@
+{
+  "run_id": "ef4fff7b-081a-44f0-bd7d-844425e675e7",
+  "slo_violations": {},
+  "slo_limits_ms": {
+    "offer": 500,
+    "start": 500,
+    "status": 200,
+    "view": 200,
+    "final": 200,
+    "return": 500,
+    "issuance_total": 5000
+  },
+  "arrival_rps": 10.0,
+  "arrival_seconds": 10,
+  "views_per_rental": 10,
+  "elapsed_seconds": 12.577153959078714,
+  "observed_offer_arrival_rps": 9.998968106526204,
+  "requests_per_second": {
+    "0": {
+      "offer": 10,
+      "start": 10,
+      "status": 55,
+      "view": 2
+    },
+    "1": {
+      "offer": 10,
+      "start": 10,
+      "status": 80,
+      "view": 81
+    },
+    "2": {
+      "offer": 10,
+      "view": 102,
+      "return": 15,
+      "start": 10,
+      "status": 76,
+      "final": 62
+    },
+    "3": {
+      "offer": 10,
+      "status": 104,
+      "final": 80,
+      "start": 10,
+      "view": 67,
+      "return": 7
+    },
+    "4": {
+      "offer": 10,
+      "view": 106,
+      "status": 106,
+      "start": 10,
+      "final": 61,
+      "return": 6
+    },
+    "5": {
+      "offer": 10,
+      "final": 82,
+      "view": 102,
+      "start": 10,
+      "status": 101,
+      "return": 11
+    },
+    "6": {
+      "offer": 10,
+      "return": 10,
+      "start": 10,
+      "status": 103,
+      "view": 98,
+      "final": 83
+    },
+    "7": {
+      "offer": 10,
+      "final": 86,
+      "start": 10,
+      "status": 110,
+      "return": 11,
+      "view": 91
+    },
+    "8": {
+      "offer": 10,
+      "view": 104,
+      "final": 86,
+      "start": 10,
+      "status": 104,
+      "return": 10
+    },
+    "9": {
+      "status": 108,
+      "offer": 10,
+      "final": 94,
+      "view": 100,
+      "start": 10,
+      "return": 9
+    },
+    "10": {
+      "view": 102,
+      "final": 89,
+      "status": 47,
+      "return": 10
+    },
+    "11": {
+      "view": 43,
+      "final": 79,
+      "return": 10,
+      "status": 2
+    },
+    "12": {
+      "view": 2,
+      "final": 14,
+      "return": 1
+    }
+  },
+  "totals": {
+    "offer:201": 100,
+    "start:201": 100,
+    "status:200": 996,
+    "view:200": 1000,
+    "return:200": 100,
+    "final:200": 816,
+    "completed_rentals": 100
+  },
+  "errors": {},
+  "rental_failures": [],
+  "latency_ms": {
+    "offer": {
+      "count": 100,
+      "p50": 14.245333964936435,
+      "p95": 43.18675003014505,
+      "p99": 63.67629091255367,
+      "max": 70.15575002878904
+    },
+    "start": {
+      "count": 100,
+      "p50": 10.868125013075769,
+      "p95": 35.69308400619775,
+      "p99": 45.105458004400134,
+      "max": 58.86675009969622
+    },
+    "status": {
+      "count": 996,
+      "p50": 3.7906670477241278,
+      "p95": 8.002165937796235,
+      "p99": 14.547124970704317,
+      "max": 23.899249965324998
+    },
+    "issuance_total": {
+      "count": 100,
+      "p50": 960.4318749625236,
+      "p95": 1264.5943750394508,
+      "p99": 1289.4840419758111,
+      "max": 1384.7854170016944
+    },
+    "view": {
+      "count": 1000,
+      "p50": 4.03537496458739,
+      "p95": 8.733583032153547,
+      "p99": 14.760874910280108,
+      "max": 25.508875027298927
+    },
+    "return": {
+      "count": 100,
+      "p50": 32.9344579949975,
+      "p95": 72.04633299261332,
+      "p99": 93.03058392833918,
+      "max": 95.90266598388553
+    },
+    "final": {
+      "count": 816,
+      "p50": 3.9274169830605388,
+      "p95": 8.658292004838586,
+      "p99": 13.92612501513213,
+      "max": 19.880375009961426
+    }
+  }
+}
